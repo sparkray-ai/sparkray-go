@@ -1,5 +1,97 @@
 # Changelog
 
+## 0.2.0 — Unreleased
+
+Aligns the client with the v2 API contract (`contracts/openapi.yaml`, a copy of the canonical file).
+This release changes public signatures; the notes below list every one.
+
+### Added
+
+- Both response dialects are handled: the unified `/v1/*` surface (bare JSON, `{"error":{…}}`) and the
+  job surface `/api/v1/*` (envelope). Every failure is an `*APIError` exposing `Status`, `Code`,
+  `Type`, `ErrorCode`, `Message`, `Reason` and `RequestID`.
+- Sentinel errors for `errors.Is`: `ErrAuthentication`, `ErrPermission` (`ErrModelNotAllowed`,
+  `ErrIPNotAllowed`, `ErrMissingCapability`), `ErrInsufficientBalance`, `ErrSpendCapExceeded`,
+  `ErrPriceChanged`, `ErrIdempotencyConflict`, `ErrRateLimited`, `ErrConcurrencyLimit`, `ErrNotFound`,
+  `ErrPricingUnavailable`, `ErrQuoteUnusable`, `ErrBudgetExceeded`, `ErrWaitTimeout`, `ErrTaskFailed`,
+  `ErrStreamFailed`, `ErrStreamInterrupted`; typed `QuoteUnusableError`, `BudgetExceededError`,
+  `TaskFailedError`, `StreamError`.
+- Spend guard: `CheckQuote`, `CreateTaskGuarded` (quote → check → create with `expectedCost`) and
+  `Run` (guarded create + wait). Fails closed on a missing, zero, negative or malformed amount, checks
+  `max(amountUsd, maxAmountUsd)` against `MaxCostUSD`, compares money in integer nano-dollars, and
+  never resubmits after a price change.
+- `Stream` for text models over `POST /api/v1/jobs/stream`, with typed errors for failures before
+  the stream, error events inside it and a missing `[DONE]`. Streams are never retried.
+- `ListModelIDs` (`GET /v1/models`), a free read-only connectivity check.
+- `ImportFile` (`POST /api/v1/files/import`).
+- `RetryTaskWith` with an optional `expectedCost`; `Tasks` iterator over the task list;
+  `Task.Err`, `Task.UnderReview`, `TaskOutput.Raw` and `TaskOutput.URLs`.
+- `ParseWebhook`, `WebhookSignature`, `WebhookEvent` and the `WebhookHeader*` / `WebhookEvent*` constants.
+- `Reason*` constants for the contract's `data.reason` values.
+- `examples/quickstart`, a runnable program that is read-only unless run with `-run -max-cost`.
+- Tests: every call is checked against the contract's operations; `Example` functions; README Go
+  blocks are compiled by the test suite.
+
+### Changed
+
+- Task create, get, list and purge use the unified endpoints: `POST /v1/tasks`,
+  `GET /v1/tasks/{taskId}`, `GET /v1/tasks` and `DELETE /v1/tasks/{taskId}/content`.
+- `CreateTask(ctx, input, idempotencyKey)` no longer takes `CreateTaskOptions`. An empty key mints a
+  UUID v4 that is reused for every automatic retry of that create; `CreateTaskResult.IdempotencyKey`
+  reports it. `Input` may be empty (sent as `{}`).
+- `RetryTask` mints a key when none is given.
+- `NewIdempotencyKey` returns a UUID v4.
+- `Quote` carries the real fields (`AmountUSD`, `Amount`, `MaxAmountUSD`, `ExpectedAmountUSD`,
+  `Unit`, `Quantity`, `PriceType`, …) and sends only `model` and `input`.
+- `APIBaseURL` is the origin `https://api.sparkray.ai`; a `BaseURL` ending in `/api/v1` is still
+  accepted.
+- `TaskList` is `{Object, Data, HasMore, NextCursor}` of full `Task` records; `ListTasksOptions` gained
+  `ID` and `Query`, and `State` / `Model` accept comma-separated values. `EachTask` passes `Task`.
+- `WaitForTerminal` ends by default at the task's `deadlineAt` plus a minute, retries transient poll
+  failures inside its timeout, and polls from 2 s up to 5 s.
+- Retries: two by default, exponential backoff from 0.5 s capped at 8 s, `Retry-After` honoured up to
+  a minute. 402, 403, 404, 409 and the active-task limit are never retried.
+- `Balance` is `{Balance, Available, Held, Currency}`. `UsageReport` gained `TimeZone`,
+  `PendingCalls`, `HeldUSD`, `Origins` and `Keys`; `UsageOptions` gained `Model`, `State`, `Origin`.
+- `VerifyWebhook` verifies `X-SparkRay-Signature: v1=<hex>` over `"<timestamp>.<raw body>"`, accepts
+  `X-SparkRay-Previous-Signature` during a rotation, and returns the task ID from the body.
+- `GetModel` sends the model ID as path segments.
+- `CreateUploadURL` no longer restricts the content type; `Upload` restarts the ticket flow once
+  after a network failure of the storage PUT.
+- Asset library: `LibraryAsset` follows the contract (`URL`, `URLExpiresAt`, `Tags`, `Existing`,
+  `WorkspaceID`, `CanRename`, `CanDelete`); `AssetList` carries `Usage` and `Limits` and is not
+  paginated; `ListAssetsOptions` is `{Kind, Source, Q, Favorite, Model, Tag, Sort}`;
+  `UpdateAssetInput` gained `Tags`; `SaveAsset` sends an `Idempotency-Key` only when given.
+  `UpdateAsset` and `DeleteAsset` are no longer retried automatically.
+- `Version` is `0.2.0`.
+
+### Removed
+
+- Quote-ID / locked-quote fields and every use of `quoteId`, `estimatedCost`, `maxCharge` and
+  `expiresAt` as quote fields.
+- `CreateTaskOptions` (`RetentionSeconds`, `WaitSeconds`) and `CreateTaskResult.Task`: the server has
+  no such parameters.
+- `TaskListItem`; `TaskOutput.Text`, `TaskOutput.Transcript` and the `TaskTranscript*` types;
+  `Asset.Layer`, `AssetLayer`, `Asset.DurationSeconds`, `Asset.Bytes`; `UploadedFile.DurationSeconds`,
+  `Width`, `Height`.
+- `FundingOverview`, `CreditFacility`, `FundingGrant` and `Balance.Total`; `UsageReport.Currency`.
+- The `ErrorCode*` constants other than `ErrorCodeReviewPending` and `ErrorCodeSubmissionRejected`;
+  `CodeUploadMismatch`, `CodeEmailNotVerified`, `CodeModelUnavailable`, `CodeGenerationRefunded` and
+  `APIError.Refunded`.
+- Asset routes that are not in the contract: `GetAssetUsage` (`/api/v1/assets/usage`),
+  `ListCharacters`, `EachCharacter`, `GetCharacter` (`/api/v1/assets/entities*`) and their types
+  (`AssetCharacter`, `AssetCharacterList`, `AssetUsage`, `AssetPlan`, `AssetScope`).
+- `AssetSourceURL`, `SaveAssetInput.Index` and `SaveAssetInput.URL`; `ListAssetsOptions.CollectionID`,
+  `EntityID`, `Cursor` and `Limit`; the asset-specific `ReasonAsset*` constants, `AssetErrorReasons`
+  and `IsAssetErrorReason`.
+- The local list of accepted upload content types.
+
+### Fixed
+
+- `go test ./...` passes offline; the live contract comparison is opt-in
+  (`SPARKRAY_CHECK_LIVE_CONTRACT=1`) and fails, rather than skips, when requested.
+- README: install from the repository, runnable examples, no invented numbers.
+
 ## 0.1.0 - 2026-12-09
 
 - Initial public release of `github.com/sparkray-ai/sparkray-go`.
