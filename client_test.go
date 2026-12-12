@@ -1138,3 +1138,76 @@ func TestNewIdempotencyKeyIsAUUIDv4(t *testing.T) {
 		t.Errorf("keys %q %q, err %v", a, b, err)
 	}
 }
+
+// -- Small helpers ------------------------------------------------------------------
+
+func TestNumberAcceptsNumbersStringsAndNull(t *testing.T) {
+	var quote Quote
+	if err := json.Unmarshal([]byte(`{"quantity":5,"unitPrice":"0.01","unitAmount":null}`), &quote); err != nil {
+		t.Fatal(err)
+	}
+	if quote.Quantity != "5" || quote.UnitPrice != "0.01" || quote.UnitAmount != "" {
+		t.Errorf("quote = %+v", quote)
+	}
+	if err := json.Unmarshal([]byte(`{"quantity":true}`), &quote); err == nil {
+		t.Error("a boolean quantity was accepted")
+	}
+	if err := json.Unmarshal([]byte(`{"quantity":"x\q"}`), &quote); err == nil {
+		t.Error("a broken string was accepted")
+	}
+}
+
+func TestParseRetryAfterReadsSecondsAndDates(t *testing.T) {
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	cases := map[string]time.Duration{
+		"":                              0,
+		"0":                             0,
+		"-5":                            0,
+		"7":                             7 * time.Second,
+		"Sat, 12 Dec 2026 10:00:30 GMT": 30 * time.Second,
+		"Sat, 12 Dec 2026 09:00:00 GMT": 0,
+		"soon":                          0,
+	}
+	for value, want := range cases {
+		if got := parseRetryAfter(value, now); got != want {
+			t.Errorf("parseRetryAfter(%q) = %v, want %v", value, got, want)
+		}
+	}
+}
+
+func TestSnippetAndReasonEdgeCases(t *testing.T) {
+	if got := snippet(nil); got != "(empty body)" {
+		t.Errorf("snippet(nil) = %q", got)
+	}
+	if got := snippet([]byte(strings.Repeat("é", 1000))); len([]rune(got)) != 201 || !strings.HasSuffix(got, "…") {
+		t.Errorf("a long body was not cut by character: %d runes", len([]rune(got)))
+	}
+	for raw, want := range map[string]string{
+		``: "", `null`: "", `{"reason":5}`: "", `{"reason":"FUTURE_REASON"}`: "FUTURE_REASON", `[1]`: "",
+	} {
+		if got := failureReason(json.RawMessage(raw)); got != want {
+			t.Errorf("failureReason(%s) = %q", raw, got)
+		}
+	}
+	var empty TaskOutput
+	if raw, err := json.Marshal(empty); err != nil || string(raw) != "{}" {
+		t.Errorf("an empty output marshals to %s, %v", raw, err)
+	}
+}
+
+func TestATransportFailureOnAReadIsRetriedThenReported(t *testing.T) {
+	calls := 0
+	client, _ := New(Options{
+		APIKey: testKey, BaseURL: "https://api.example.invalid",
+		Sleep: func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
+		HTTPClient: doerFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			return nil, errors.New("connection refused")
+		}),
+	})
+	_, err := client.ListModelIDs(context.Background())
+	var transport *transportError
+	if !errors.As(err, &transport) || calls != 3 {
+		t.Fatalf("err %v after %d calls", err, calls)
+	}
+}

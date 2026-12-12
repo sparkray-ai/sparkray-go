@@ -62,17 +62,3 @@ func allDigits(text string) bool {
 	}
 	return true
 }
-
-// formatNanoUSD renders nano-dollars as a plain decimal string without
-// trailing fractional zeros.
-func formatNanoUSD(nanos int64) string {
-	sign := ""
-	if nanos < 0 {
-		sign, nanos = "-", -nanos
-	}
-	whole, fraction := nanos/nanosPerUSD, nanos%nanosPerUSD
-	if fraction == 0 {
-		return fmt.Sprintf("%s%d", sign, whole)
-	}
-	return strings.TrimRight(fmt.Sprintf("%s%d.%09d", sign, whole, fraction), "0")
-}
