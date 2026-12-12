@@ -1,51 +1,41 @@
 // Package sparkray is the official SparkRay client for Go.
 //
-// SparkRay serves image, video and audio generation models behind one API. This
-// package covers the asynchronous media workflow end to end: discover a model and
-// its input schema, upload local reference material, quote a request, submit it,
-// wait for a terminal state, and collect the result.
+// SparkRay serves image, video, audio and text models behind one API, billed
+// in USD, pay as you go. This package covers the asynchronous task workflow end
+// to end — find a model, upload reference material, quote a request for free,
+// create the task (paid), wait for a terminal state and collect the result —
+// plus text streaming, balance and usage, the asset library and webhook
+// verification.
 //
-// Text models are deliberately out of scope. They speak the OpenAI, Anthropic and
-// Gemini wire formats, so the established clients for those already work against
-// this service; wrapping them here would add nothing. The one piece of this package
-// they do need is Upload: a chat model that reads images, video or audio takes the
-// sparkray://f/ URI it returns in an image_url, video_url or audio_url message part.
+// Two response dialects sit behind one client, and this package hides the
+// difference:
+//
+//   - The unified surface (/v1/*) answers bare JSON objects and reports errors
+//     as {"error":{message,type,code}}. Task create, get, list and purge use it.
+//   - The job surface (/api/v1/*) wraps everything in a {code,msg,data,
+//     request_id} envelope. Quote, retry, streaming, balance, usage, uploads,
+//     download links and assets use it.
+//
+// Both kinds of failure become *APIError, classified against the sentinel
+// errors (ErrInsufficientBalance, ErrPriceChanged, …) for errors.Is.
+//
+// Spending is always explicit: Quote is free and read-only, CreateTask and Run
+// are paid. CreateTaskGuarded and Run quote first, refuse an unusable quote or
+// one above your MaxCostUSD, and send the quoted amount as expectedCost so the
+// server refuses rather than reserves more.
 //
 // It depends on the standard library only.
-//
-// What it covers is the asynchronous generation pipeline: find a model and its
-// input schema, quote it, create a task, poll that task to a terminal state,
-// upload reference media, refresh an expired artefact link, and verify the
-// webhook that announces a result. Files worth keeping go into the asset
-// library (SaveAsset), where they get a stable sparkray://a/ reference that does
-// not expire. Text models are reached through the
-// OpenAI, Anthropic and Gemini compatible layers instead, where the official
-// libraries work by changing only the base URL.
-//
-// Two things decide most of the code below:
-//
-//   - Every /api/v1 response is the {code,msg,data,request_id} envelope, and a
-//     successful HTTP status does not mean the call succeeded. Branch on the
-//     business code, never on the message text.
-//   - HTTP 202 from task creation means accepted, not finished. Success or
-//     failure is reported by the task's state, read back with GetTask.
-//
-// The contract this file is written against is published at
-// https://sparkray.ai/docs/openapi.yaml.
 package sparkray
 
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	cryptorand "crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"math/rand"
 	"net/http"
 	"net/url"
@@ -56,70 +46,63 @@ import (
 	"time"
 )
 
-// Version is this package's released version, and the only place that number
-// is written down. UserAgent derives from it, so bumping it here is the whole
-// release edit — a second literal somewhere else is how a client ends up
-// announcing a version it is not.
-//
-// Keep it equal to the git tag it ships under, without the leading v. Nothing
-// enforces that from inside the package: there is no build metadata to read
-// back, because a tagged module exposes its version only to the programs that
-// depend on it, and never to itself.
-const Version = "0.1.0"
+// Version is this package's version, and the only place that number is
+// written down. UserAgent derives from it.
+const Version = "0.2.0"
 
-// UserAgent identifies this client on every API request.
-//
-// Without it net/http sends Go-http-client/1.1, which says nothing beyond "a
-// Go program". That is the difference between being able to answer "which
-// clients are affected by this" from a log and having to guess: a bad release,
-// a version-specific bug or a deprecation all become visible only if the
-// requests carry a version.
-//
-// The shape matches the sibling clients (SparkRay-Java/…, SparkRay-PHP/…) so
-// that one query covers every language.
+// UserAgent identifies this client on every API request, so a log can answer
+// "which client versions are affected". The shape matches the sibling clients
+// (SparkRay-Java/…, SparkRay-PHP/…).
 const UserAgent = "SparkRay-Go/" + Version
 
 // Defaults for a new Client. Every one of them can be overridden in Options.
 const (
-	// APIBaseURL is the only production API root.
-	APIBaseURL = "https://api.sparkray.ai/api/v1"
+	// APIBaseURL is the production API origin. Both surfaces live under it:
+	// /v1/* and /api/v1/*.
+	APIBaseURL = "https://api.sparkray.ai"
 
 	// DefaultRequestTimeout bounds one JSON API attempt, not the whole call.
 	// Give the context its own deadline to bound a call including retries.
 	DefaultRequestTimeout = 30 * time.Second
 
 	// DefaultUploadTimeout bounds the PUT that streams bytes into object
-	// storage. It is deliberately far longer than DefaultRequestTimeout:
-	// audio and video may be 90 MiB, and 30 seconds would demand a sustained
-	// 25 Mbit/s upstream from the caller. A connection cut halfway through
-	// reports a timeout, which reads like a network fault but is this client
-	// hanging up on itself.
+	// storage. It is far longer than DefaultRequestTimeout because large
+	// media takes a while on an ordinary uplink.
 	DefaultUploadTimeout = 10 * time.Minute
 
-	// DefaultWaitTimeout bounds WaitForTerminal. It is a local safety bound,
-	// not a service level: reaching it says nothing about the remote task.
-	DefaultWaitTimeout = 10 * time.Minute
+	// DefaultWaitTimeout bounds WaitForTerminal before the task's own
+	// deadlineAt is known: the 20 minute task deadline plus TaskDeadlineGrace.
+	// Once a poll returns deadlineAt, the wait ends at deadlineAt plus the
+	// grace instead. It is a local bound, not a verdict on the task.
+	DefaultWaitTimeout = 20*time.Minute + TaskDeadlineGrace
+
+	// TaskDeadlineGrace is added to a task's deadlineAt to get the default
+	// end of a wait.
+	TaskDeadlineGrace = 60 * time.Second
 
 	// DefaultPollInterval is the first gap between task polls; the gap grows
 	// by half on every pass and stops at MaxPollInterval.
 	DefaultPollInterval = 2 * time.Second
 	// MaxPollInterval caps the growth of the polling gap.
-	MaxPollInterval = 15 * time.Second
+	MaxPollInterval = 5 * time.Second
 
-	// DefaultMaxRetries is how many extra attempts a replayable request gets.
-	DefaultMaxRetries = 3
+	// DefaultMaxRetries is how many extra attempts a retry-safe request gets.
+	DefaultMaxRetries = 2
 
 	// WebhookTolerance is the default clock skew VerifyWebhook accepts.
 	WebhookTolerance = 5 * time.Minute
 
-	baseRetryDelay   = 500 * time.Millisecond
-	maxRetryDelay    = 8 * time.Second
-	maxResponseBytes = 8 << 20
+	baseRetryDelay          = 500 * time.Millisecond
+	maxRetryDelay           = 8 * time.Second
+	maxRetryAfter           = 60 * time.Second
+	maxResponseBytes        = 8 << 20
+	maxIdempotencyKeyLength = 255
+	maxRetryKeyLength       = 200
 )
 
-// Task states. The two in-flight states are the stable part of this set:
-// treat anything else as terminal rather than listing the terminal values,
-// so that a state added later ends a wait instead of extending it forever.
+// Task states. queued and running are in flight; succeeded, failed, expired
+// and canceled are terminal. Anything this client does not know is treated as
+// terminal, so a state added later ends a wait instead of extending it forever.
 const (
 	StateQueued    = "queued"
 	StateRunning   = "running"
@@ -129,76 +112,23 @@ const (
 	StateExpired   = "expired"
 )
 
-// Failure identifiers reported on a terminal task. The set is closed; handle
-// any value you do not recognise the way you handle ErrorCodeUpstreamFailed.
+// Error codes a task record may carry in ErrorCode. The set is open; handle a
+// value you do not recognise as a generic failure.
 const (
-	ErrorCodeInvalidRequest         = "invalid_request"
-	ErrorCodeUnsupportedCombination = "unsupported_combination"
-	ErrorCodeContentRejected        = "content_rejected"
-	ErrorCodeRateLimited            = "rate_limited"
-	ErrorCodeUpstreamUnavailable    = "upstream_unavailable"
-	ErrorCodeGenerationFailed       = "generation_failed"
-	ErrorCodeTimeout                = "timeout"
-	ErrorCodeInvalidAsset           = "invalid_asset"
-	ErrorCodeUpstreamFailed         = "upstream_failed"
+	// ErrorCodeReviewPending on a queued or running task means the submission
+	// is being verified. It is not a failure: keep the ID and keep polling.
+	ErrorCodeReviewPending = "review_pending"
+	// ErrorCodeSubmissionRejected on a failed, settled task means it was
+	// rejected before running and the reservation was released.
+	ErrorCodeSubmissionRejected = "submission_rejected"
 )
 
-// Business codes worth naming. They travel in the envelope's code field and
-// are the thing to branch on: several of them share one HTTP status.
-//
-//	40003  the bytes that were uploaded do not match the ticket that was
-//	       issued for them (size, media type or signature). Not retryable:
-//	       request a fresh ticket with the real content type and size and
-//	       upload again.
-//	40004  the request is valid but no deployment serves this exact
-//	       combination of settings right now. Not retryable: change the
-//	       parameter named in the message, or pick another model. Waiting
-//	       does not help, and nothing was created or held.
-//	40310  the account has not verified its email address yet, so its keys
-//	       cannot run models. Not retryable from code: open the verification
-//	       link sent at sign-up, or send a new one from the Console. The same
-//	       key works as soon as the address is verified.
-//	40901  the quote expired, or the request or price changed since it was
-//	       signed. Quote again, then resubmit.
-//	503    a supporting dependency is briefly unavailable. Retryable; honour
-//	       Retry-After when the response carries it.
-//	50301  the model itself has no usable deployment or effective price.
-//	       Retryable, but repetition will not fix an unlisted model.
-//	50302  a synchronous generation failed at the model and the hold was
-//	       released, so nothing was charged. The same request body is safe to
-//	       submit again — under a new idempotency key, because the old key is
-//	       already spent on the attempt that failed. This client therefore
-//	       does not resend it for you.
-//
-// 503, 50301 and 50302 share HTTP 503 and mean three different things, which
-// is the reason this client reads the business code first and the status
-// second.
+// Content states of a task record.
 const (
-	CodeSuccess                = 200
-	CodeUploadMismatch         = 40003
-	CodeUnsupportedCombination = 40004
-	CodeInsufficientBalance    = 40201
-	CodeSpendCapReached        = 40202
-	CodeEmailNotVerified       = 40310
-	CodeQuoteRejected          = 40901
-	CodeDependencyUnavailable  = 503
-	CodeModelUnavailable       = 50301
-	CodeGenerationRefunded     = 50302
+	ContentPresent = "present"
+	ContentExpired = "expired"
+	ContentPurged  = "purged"
 )
-
-// retryableHTTP holds the statuses worth another attempt when the response
-// body is not our envelope at all, for example an edge network error page.
-var retryableHTTP = map[int]bool{408: true, 429: true, 500: true, 502: true, 503: true, 504: true}
-
-// retryableCode holds the business codes worth another attempt with the exact
-// same bytes. CodeGenerationRefunded is deliberately absent: it needs a new
-// idempotency key, so resending it here would be a different request.
-var retryableCode = map[int]bool{
-	429:                       true,
-	500:                       true,
-	CodeDependencyUnavailable: true,
-	CodeModelUnavailable:      true,
-}
 
 // envelope is the shape every /api/v1 endpoint returns. Data stays raw so each
 // call site decodes it into whatever it actually expects.
@@ -209,99 +139,29 @@ type envelope struct {
 	RequestID string          `json:"request_id"`
 }
 
-// APIError is a rejected call: an HTTP status, the business code to branch on,
-// and the request ID to quote to support. Recover it with errors.As.
-type APIError struct {
-	// Status is the HTTP status. It is 0 when no response was parsed.
-	Status int
-	// Code is the business code from the envelope, 0 when the body was not an
-	// envelope. Branch on this, not on Message.
-	Code int
-	// Message is the server's explanation, in English unless the account or
-	// the Accept-Language header selects another language. Never parse it.
-	Message string
-	// RequestID correlates this call with our logs.
-	RequestID string
-	// RetryAfter is the server's own backoff request, 0 when absent.
-	RetryAfter time.Duration
-	// Reason is the failure envelope's data.reason, a stable machine-readable
-	// refinement of Code, and empty when the server sent none. Branch on it
-	// (or on Code), never on Message. The asset library's values are the
-	// Reason* constants; any other value is passed through exactly as
-	// received, so keep a default branch and treat an unknown one like an
-	// empty one.
-	Reason string
+// unifiedError is the error body of the /v1 surface.
+type unifiedError struct {
+	Error *struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    string `json:"code"`
+	} `json:"error"`
 }
 
-func (e *APIError) Error() string {
-	parts := []string{fmt.Sprintf("sparkray: %s", e.Message)}
-	if e.Code != 0 {
-		parts = append(parts, fmt.Sprintf("code %d", e.Code))
-	}
-	if e.Reason != "" {
-		parts = append(parts, fmt.Sprintf("reason %s", e.Reason))
-	}
-	if e.Status != 0 {
-		parts = append(parts, fmt.Sprintf("HTTP %d", e.Status))
-	}
-	if e.RequestID != "" {
-		parts = append(parts, fmt.Sprintf("request_id %s", e.RequestID))
-	}
-	return strings.Join(parts, ", ")
-}
-
-// Retryable reports whether sending the identical request again is worth it.
-func (e *APIError) Retryable() bool {
-	if e.Code != 0 {
-		return retryableCode[e.Code]
-	}
-	return retryableHTTP[e.Status]
-}
-
-// Refunded reports code 50302: generation failed at the model and the hold was
-// released, so this cost nothing. Submit the same input again under a new
-// idempotency key.
-func (e *APIError) Refunded() bool { return e.Code == CodeGenerationRefunded }
-
-// WaitTimeoutError means a local polling deadline elapsed. It is not evidence
-// that the task failed: the generation is still running somewhere, so store
-// TaskID and reconcile it later instead of submitting the work twice.
-type WaitTimeoutError struct {
-	TaskID    string
-	Timeout   time.Duration
-	LastState string
-}
-
-func (e *WaitTimeoutError) Error() string {
-	return fmt.Sprintf(
-		"sparkray: task %s did not finish within the local %s deadline (last state %q); its remote state is unknown",
-		e.TaskID, e.Timeout, e.LastState,
-	)
-}
-
-// Unwrap lets errors.Is(err, context.DeadlineExceeded) recognise this.
-func (e *WaitTimeoutError) Unwrap() error { return context.DeadlineExceeded }
-
-// Webhook rejection reasons. Every one of them wraps ErrWebhookRejected, so a
-// handler that only wants to answer 401 can test for that alone.
-var (
-	ErrWebhookRejected  = errors.New("sparkray: webhook rejected")
-	ErrWebhookStale     = fmt.Errorf("%w: timestamp outside the tolerance window", ErrWebhookRejected)
-	ErrWebhookSignature = fmt.Errorf("%w: signature mismatch", ErrWebhookRejected)
-)
+var contextDeadlineExceeded = context.DeadlineExceeded
 
 // ModelPrice is one price tier of a model.
 type ModelPrice struct {
 	// Variant identifies the tier, for example "720p" or
 	// "duration=5;resolution=720p". Empty when the model has a single price.
 	Variant string `json:"variant"`
-	// Unit is per_image, per_second, per_request, per_1k_tokens or
-	// per_1k_characters (text-to-speech priced on the length of the script).
-	// Treat it as open: a unit added later must not break a client that only
-	// displays it.
+	// Unit is the billing unit, for example per_image or per_second. Treat it
+	// as open: a unit added later must not break a client that only displays
+	// it.
 	Unit string `json:"unit"`
 	// Price is a decimal USD string. Keep it a string end to end; binary
-	// floating point cannot hold these amounts exactly.
+	// floating point cannot hold these amounts exactly. A list price is not a
+	// quote: price a concrete request with Quote.
 	Price string `json:"price"`
 	// RegularPrice is the undiscounted price, present only while an offer runs.
 	RegularPrice string     `json:"regularPrice,omitempty"`
@@ -319,7 +179,8 @@ type ModelExample struct {
 }
 
 // Model is one callable endpoint from the authenticated catalogue. The typed
-// fields are the ones an integration usually reads; the response carries more.
+// fields are the ones an integration usually reads; the catalogue may carry
+// more, and fields beyond Model may be absent.
 type Model struct {
 	// Model is the exact identifier to pass as CreateTaskInput.Model.
 	Model  string `json:"model"`
@@ -330,32 +191,26 @@ type Model struct {
 	Provider string `json:"provider"`
 	// Modality is image, video, audio or text.
 	Modality string `json:"modality"`
-	// Tasks holds exactly one internal classification and is not always the
-	// suffix of Model: editing endpoints publish as .../edit and classify as
-	// image-to-image, or as image-edit for single-purpose tools such as
-	// background removal. Call with Model; group with Tasks. The set is open
-	// and grows as models are added.
+	// Tasks classifies the endpoint, for example text-to-image. The set is
+	// open and grows as models are added.
 	Tasks []string `json:"tasks"`
 	Async bool     `json:"async"`
-	// Toolkit groups related endpoints for display: subject-swap for identity
-	// swaps, studio-tools for single-purpose image and video tools such as
-	// upscaling. Empty when the model belongs to no toolkit. It takes no part
-	// in routing, pricing or authorization, and the set is open.
+	// Toolkit groups related endpoints for display. It takes no part in
+	// routing, pricing or authorization, and the set is open.
 	Toolkit string `json:"toolkit,omitempty"`
 	// TaskTimeoutSeconds is the platform execution deadline, not the duration
 	// of the media that comes out.
-	TaskTimeoutSeconds int `json:"taskTimeoutSeconds"`
-	// Enabled and Available both have to be true before a model can be called.
-	Enabled   bool `json:"enabled"`
-	Available bool `json:"available"`
+	TaskTimeoutSeconds int  `json:"taskTimeoutSeconds"`
+	Enabled            bool `json:"enabled"`
+	Available          bool `json:"available"`
 	// QuantityField names the input field that multiplies the price.
 	QuantityField string       `json:"quantityField"`
 	Pricing       []ModelPrice `json:"pricing"`
 	StartingPrice *ModelPrice  `json:"startingPrice,omitempty"`
-	// InputSchema is JSON Schema 2020-12 and stays raw on purpose: it is what
+	// InputSchema is JSON Schema and stays raw on purpose: it is what
 	// validates your input and what a form generator renders, and both jobs
 	// want the document itself. Request it with ListModelsOptions.IncludeSchema
-	// or read it from GetModel, which always includes it.
+	// or read it from GetModel.
 	InputSchema json.RawMessage `json:"inputSchema,omitempty"`
 	// Version changes whenever the schema or metadata changes; cache on it.
 	Version       string         `json:"version"`
@@ -363,7 +218,7 @@ type Model struct {
 	Badges        []string       `json:"badges"`
 	RelatedModels []string       `json:"relatedModels"`
 	Examples      []ModelExample `json:"examples,omitempty"`
-	UpdatedAt     time.Time      `json:"updatedAt"`
+	UpdatedAt     *time.Time     `json:"updatedAt,omitempty"`
 }
 
 // ModelList is the ListModels response.
@@ -372,72 +227,142 @@ type ModelList struct {
 	Items []Model `json:"items"`
 }
 
-// Quote is a signed price for one exact request. It reserves nothing and
-// guarantees no capacity; it only fixes the price for five minutes.
+// ModelID is one row of ListModelIDs: an identifier, no price and no schema.
+type ModelID struct {
+	ID     string `json:"id"`
+	Object string `json:"object"`
+	// Created is the Unix time of the response, not a release date.
+	Created  int64    `json:"created"`
+	OwnedBy  string   `json:"owned_by"`
+	Modality string   `json:"modality,omitempty"`
+	Tasks    []string `json:"tasks,omitempty"`
+}
+
+// ModelIDList is the ListModelIDs response.
+type ModelIDList struct {
+	Object string    `json:"object"`
+	Data   []ModelID `json:"data"`
+}
+
+// Quote is the free, read-only price estimate for one exact request. It
+// reserves nothing, creates nothing and locks nothing: it is an estimate, and
+// the price can still change before you create the task. Send AmountUSD back
+// as CreateTaskInput.ExpectedCost (CreateTaskGuarded does this for you) and
+// the server refuses the task instead of reserving more.
+//
+// Every amount is a decimal USD string. Compare them as decimals, never as
+// binary floating point; CheckQuote does.
 type Quote struct {
-	// QuoteID goes back to CreateTask together with ExpectedCost.
-	QuoteID string `json:"quoteId"`
-	Model   string `json:"model"`
-	// EstimatedCost is what the request is expected to cost, MaxCharge the
-	// ceiling. Both are decimal USD strings.
-	EstimatedCost string `json:"estimatedCost"`
-	MaxCharge     string `json:"maxCharge"`
-	Currency      string `json:"currency"`
-	// Quantity and Unit explain how the amount was reached.
-	Quantity  string    `json:"quantity"`
-	Unit      string    `json:"unit"`
-	ExpiresAt time.Time `json:"expiresAt"`
+	ServerTime time.Time `json:"serverTime"`
+	Model      string    `json:"model"`
+	// AmountUSD is the amount that would be reserved for this exact input.
+	AmountUSD string `json:"amountUsd"`
+	// Amount is the legacy alias of AmountUSD; read AmountUSD.
+	Amount   string `json:"amount"`
+	Currency string `json:"currency"`
+	// Unit and Quantity are the billing unit and count.
+	Unit     string `json:"unit"`
+	Quantity Number `json:"quantity"`
+	// PriceType is "estimate".
+	PriceType   string `json:"priceType"`
+	BillingMode string `json:"billingMode,omitempty"`
+	Variant     string `json:"variant,omitempty"`
+	UnitPrice   Number `json:"unitPrice,omitempty"`
+	UnitAmount  Number `json:"unitAmount,omitempty"`
+	// ExpectedAmountUSD and MaxAmountUSD are present only for some models: the
+	// expected and the worst-case amount.
+	ExpectedAmountUSD string `json:"expectedAmountUsd,omitempty"`
+	MaxAmountUSD      string `json:"maxAmountUsd,omitempty"`
+	// RegularAmountUSD, OfferLabel, OfferPercent and OfferEndsAt are present
+	// while a time-limited price applies.
+	RegularAmountUSD string          `json:"regularAmountUsd,omitempty"`
+	OfferLabel       string          `json:"offerLabel,omitempty"`
+	OfferPercent     string          `json:"offerPercent,omitempty"`
+	OfferEndsAt      *time.Time      `json:"offerEndsAt,omitempty"`
+	BillingRoutes    json.RawMessage `json:"billingRoutes,omitempty"`
+}
+
+// Number is a JSON value that may arrive as a number or as a string; it keeps
+// the text exactly as received, so no precision is lost on the way through.
+type Number string
+
+// UnmarshalJSON accepts a JSON number, a JSON string or null.
+func (n *Number) UnmarshalJSON(data []byte) error {
+	text := strings.TrimSpace(string(data))
+	switch {
+	case text == "null":
+		*n = ""
+	case strings.HasPrefix(text, `"`):
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		*n = Number(s)
+	default:
+		var number json.Number
+		if err := json.Unmarshal(data, &number); err != nil {
+			return err
+		}
+		*n = Number(number)
+	}
+	return nil
 }
 
 // CreateTaskInput is the body shared by Quote and CreateTask.
 type CreateTaskInput struct {
 	// Model is an exact identifier from the catalogue.
 	Model string `json:"model"`
-	// Input is validated against that model's input schema. Media fields take
-	// a public HTTPS URL, a committed sparkray:// URI, or a small Base64 data URI.
-	// Image fields also take a persona image created in the Console, as
-	// sparkray://p/<assetId>, from keys created in your personal workspace.
+	// Input holds the model-specific parameters, validated against that
+	// model's input schema. Nil is sent as {}. Media fields take a public HTTPS
+	// URL, an upload URI (sparkray://f/…) or a saved asset URI (sparkray://a/…).
 	Input map[string]any `json:"input"`
-	// CallBackURL is an optional public HTTPS endpoint for terminal delivery.
-	// Verify every delivery with VerifyWebhook before acting on it.
-	CallBackURL string `json:"callBackUrl,omitempty"`
-	// QuoteID and ExpectedCost together confirm a price: if the price moved
-	// since the quote was signed, the task is rejected with code 40901 instead
-	// of being accepted at the new amount.
-	QuoteID      string `json:"quoteId,omitempty"`
+	// WebhookURL is an optional public HTTPS endpoint that receives the
+	// task.succeeded or task.failed notification. Verify every delivery with
+	// VerifyWebhook before acting on it.
+	WebhookURL string `json:"webhookUrl,omitempty"`
+	// CallBackURL is the former name of WebhookURL and is sent as webhookUrl
+	// when WebhookURL is empty.
+	//
+	// Deprecated: use WebhookURL.
+	CallBackURL string `json:"-"`
+	// ExpectedCost, a decimal USD string, makes the server refuse the task
+	// (409, ErrPriceChanged) instead of reserving more than this. Set it to
+	// the AmountUSD of a quote exactly as received; CreateTaskGuarded does so.
 	ExpectedCost string `json:"expectedCost,omitempty"`
+}
+
+// wire returns the body to send: Input defaults to {} and the deprecated
+// CallBackURL travels as webhookUrl.
+func (in CreateTaskInput) wire() CreateTaskInput {
+	out := in
+	if out.Input == nil {
+		out.Input = map[string]any{}
+	}
+	if out.WebhookURL == "" {
+		out.WebhookURL = in.CallBackURL
+	}
+	return out
 }
 
 // CreateTaskResult is the acceptance record, not a result.
 type CreateTaskResult struct {
 	TaskID string `json:"taskId"`
-	// State is queued for a new submission. An idempotent replay reports the
-	// original task's current state instead, which may already be terminal.
+	// ID repeats TaskID on the unified surface.
+	ID    string `json:"id,omitempty"`
+	Model string `json:"model,omitempty"`
+	// State is queued or running for a new submission. An idempotent replay
+	// reports the original task, whose state may have moved on since.
 	State string `json:"state"`
-	// EstimatedCost is the amount held, and the ceiling on the final charge.
-	// Unused funds are released; nothing above the hold is ever collected.
-	//
-	// It is **empty when Task is non-nil**. A task that already finished has a
-	// real cost rather than an estimate, and the service sends that instead;
-	// the number is Task.Cost.
-	EstimatedCost string `json:"estimatedCost"`
-	// DeadlineAt is the server's execution deadline, fixed at acceptance. It
-	// is not a local wait bound and not an artefact expiry.
-	DeadlineAt time.Time `json:"deadlineAt"`
-
-	// Task is the complete terminal record, and is non-nil only when
-	// CreateTaskOptions.WaitSeconds was set and the task finished inside that
-	// budget. It is exactly what GetTask would return.
-	//
-	// Nil is the ordinary outcome and is not a failure: the wait ran out, the
-	// task is still running, and you poll from here. **Setting WaitSeconds is
-	// an optimisation, never a guarantee** — code that reads Task without
-	// checking for nil works right up until the first slow generation.
-	//
-	// Note this is not the same question as "is it finished": State can
-	// already be terminal on a nil Task, because an idempotent replay reports
-	// the original task's current state. InFlight answers that one.
-	Task *Task `json:"-"`
+	// EstimatedCost is the amount reserved (held), not the final charge.
+	EstimatedCost string    `json:"estimatedCost"`
+	CreatedAt     time.Time `json:"createdAt"`
+	// PendingVerification is set by job-surface responses while the
+	// submission is being verified. The task exists: keep the ID, keep
+	// polling, never resubmit.
+	PendingVerification bool `json:"pendingVerification,omitempty"`
+	// IdempotencyKey is the key this create was sent under. Reusing it with
+	// the identical request returns this same task instead of a new one.
+	IdempotencyKey string `json:"-"`
 }
 
 // InFlight reports whether the task was still queued or running when the
@@ -453,144 +378,141 @@ type RetryTaskResult struct {
 	SourceTaskID string `json:"sourceTaskId"`
 }
 
-// Asset is one generated artefact.
+// Asset is one output entry of a finished task, when the model reports its
+// outputs as objects. Every field is optional.
 type Asset struct {
 	// Key identifies this output for CreateDownloadURL.
 	Key string `json:"key,omitempty"`
-	// URL is a signed link that works on its own. Never attach your API key to
-	// it: it is already a bearer grant, and sending the key leaks it to storage.
-	// It is absent while Pending or Unavailable is true.
-	URL string `json:"url,omitempty"`
-	// ExpiresAt is this link's expiry, normally about twenty minutes out. It is
-	// not the retention deadline of the result; poll again for a fresh link.
-	ExpiresAt       *time.Time `json:"expiresAt,omitempty"`
-	MIME            string     `json:"mime,omitempty"`
-	Width           int        `json:"width,omitempty"`
-	Height          int        `json:"height,omitempty"`
-	DurationSeconds float64    `json:"durationSeconds,omitempty"`
-	Bytes           int64      `json:"bytes,omitempty"`
-	Role            string     `json:"role,omitempty"`
-	// Pending means the artefact is still being copied into our own storage.
+	// URL is a short-lived signed link that works on its own. Never persist
+	// it, never log it, and never attach your API key to it.
+	URL       string     `json:"url,omitempty"`
+	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
+	MIME      string     `json:"mime,omitempty"`
+	Width     int        `json:"width,omitempty"`
+	Height    int        `json:"height,omitempty"`
+	Role      string     `json:"role,omitempty"`
+	// Pending means the output is not linkable yet.
 	Pending bool `json:"pending,omitempty"`
 	// Unavailable means it will not arrive; do not keep waiting for it.
 	Unavailable bool `json:"unavailable,omitempty"`
-	// Layer is set only on the outputs of a layer-decomposition task.
-	Layer *AssetLayer `json:"layer,omitempty"`
 }
 
-// AssetLayer places one output of a layer-decomposition task.
-//
-// The first asset is the base image (the source with the separated elements
-// removed, ZIndex 0) and every other asset is one transparent PNG layer. Stack
-// them by ascending ZIndex to rebuild the picture, rather than relying on the
-// order of Assets.
-type AssetLayer struct {
-	ZIndex int `json:"zIndex"`
-	// Name is the model's own label for the layer, when it gives one.
-	Name string `json:"name,omitempty"`
-	// BoundingBox is [x1, y1, x2, y2] in base-image pixels: scale the layer
-	// into that box to put it back in place. It is nil on the base image and on
-	// models that do not report positions, where the layers still work as
-	// standalone cut-outs.
-	BoundingBox []int `json:"boundingBox,omitempty"`
-}
-
-// TaskOutput is the result payload of a finished task.
-//
-// Not every endpoint produces files. Transcription and other text endpoints
-// answer in Text and return no assets at all, so check what you actually got
-// before reaching for Assets[0].
+// TaskOutput is the result payload of a succeeded task. Its shape is
+// model-specific: Assets is filled when the model reports an "assets" list of
+// objects, and Raw always holds the whole payload as received. URLs collects
+// the links from the places result lists commonly appear.
 type TaskOutput struct {
-	// Text is the plain-text result. For a multichannel transcription it holds
-	// one line per channel, in channel order.
-	Text string `json:"text,omitempty"`
-	// Transcript is the structured speech-to-text result, with timing and
-	// language details. Nil on every other task, and on transcription models
-	// that return plain text only.
-	Transcript *TaskTranscript `json:"transcript,omitempty"`
-	Assets     []Asset         `json:"assets,omitempty"`
+	Assets []Asset `json:"assets,omitempty"`
+	// Raw is the output JSON exactly as received.
+	Raw json.RawMessage `json:"-"`
 }
 
-// TaskTranscript is a structured transcription. It is erased together with the
-// rest of the output on the prompt-retention schedule.
-type TaskTranscript struct {
-	Text string `json:"text,omitempty"`
-	// Language is the detected language as the model reports it, for example
-	// "en"; LanguageCode is the ISO 639-3 form, for example "eng", when known.
-	Language     string `json:"language,omitempty"`
-	LanguageCode string `json:"languageCode,omitempty"`
-	// LanguageProbability is the confidence of that detection, 0 to 1. It is a
-	// pointer because "not reported" and "zero confidence" are different.
-	LanguageProbability *float64 `json:"languageProbability,omitempty"`
-	// DurationSeconds is the length of the transcribed audio.
-	DurationSeconds float64              `json:"durationSeconds,omitempty"`
-	Words           []TaskTranscriptWord `json:"words,omitempty"`
-	// Channels has one entry per audio channel when multichannel
-	// transcription was requested, and is empty otherwise.
-	Channels []TaskTranscriptChannel `json:"channels,omitempty"`
+// UnmarshalJSON keeps the raw payload and decodes Assets when it fits.
+func (o *TaskOutput) UnmarshalJSON(data []byte) error {
+	o.Raw = append(json.RawMessage(nil), data...)
+	var shape struct {
+		Assets []Asset `json:"assets"`
+	}
+	// A model whose output has another shape still decodes: Raw carries it.
+	if json.Unmarshal(data, &shape) == nil {
+		o.Assets = shape.Assets
+	}
+	return nil
 }
 
-// TaskTranscriptWord is one timed segment of a transcript. Start and End are
-// seconds from the beginning of the audio.
-type TaskTranscriptWord struct {
-	Text  string  `json:"text"`
-	Start float64 `json:"start"`
-	End   float64 `json:"end"`
-	// Type is the segment type, for example "word", when the model reports one.
-	Type string `json:"type,omitempty"`
-	// SpeakerID is present only when the model separates speakers.
-	SpeakerID string `json:"speakerId,omitempty"`
+// MarshalJSON writes the payload back as received.
+func (o TaskOutput) MarshalJSON() ([]byte, error) {
+	if len(o.Raw) > 0 {
+		return o.Raw, nil
+	}
+	type plain TaskOutput
+	return json.Marshal(plain(o))
 }
 
-// TaskTranscriptChannel is the transcript of one audio channel.
-type TaskTranscriptChannel struct {
-	// Index is zero-based.
-	Index        int                  `json:"index"`
-	Text         string               `json:"text,omitempty"`
-	Language     string               `json:"language,omitempty"`
-	LanguageCode string               `json:"languageCode,omitempty"`
-	Words        []TaskTranscriptWord `json:"words,omitempty"`
+// outputListKeys are the fields result lists commonly appear under.
+var outputListKeys = []string{"assets", "images", "videos", "audios", "outputs", "files", "resultUrls", "urls", "data"}
+
+// URLs returns every link found under the usual result fields (assets,
+// images, videos, audios, outputs, files, resultUrls, urls, data), in that
+// order: plain strings and the "url" of objects. The links are short-lived;
+// use them now, and use CreateDownloadURL for a fresh one later.
+func (o *TaskOutput) URLs() []string {
+	if o == nil || len(o.Raw) == 0 {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(o.Raw, &fields) != nil {
+		return nil
+	}
+	var urls []string
+	add := func(raw json.RawMessage) {
+		var text string
+		if json.Unmarshal(raw, &text) == nil {
+			if text != "" {
+				urls = append(urls, text)
+			}
+			return
+		}
+		var object struct {
+			URL string `json:"url"`
+		}
+		if json.Unmarshal(raw, &object) == nil && object.URL != "" {
+			urls = append(urls, object.URL)
+		}
+	}
+	for _, key := range outputListKeys {
+		raw, ok := fields[key]
+		if !ok {
+			continue
+		}
+		var list []json.RawMessage
+		if json.Unmarshal(raw, &list) == nil {
+			for _, item := range list {
+				add(item)
+			}
+			continue
+		}
+		add(raw)
+	}
+	return urls
 }
 
-// TaskRetention says when this task's content disappears and which layer
-// decided it: the per-request header, the account setting, or the platform
-// maximum.
+// TaskRetention says when this task's content is scheduled for removal.
 type TaskRetention struct {
 	OutputsExpireAt time.Time `json:"outputsExpireAt"`
 	PromptsExpireAt time.Time `json:"promptsExpireAt"`
 	Source          string    `json:"source"`
 }
 
-// Task is the full record returned by GetTask. Terminal and non-terminal
-// states share this shape.
+// Task is the full record returned by GetTask and ListTasks. Terminal and
+// non-terminal states share this shape.
 type Task struct {
 	TaskID string `json:"taskId"`
 	// SourceTaskID is set when this task came from RetryTask.
 	SourceTaskID string `json:"sourceTaskId,omitempty"`
 	Model        string `json:"model"`
 	State        string `json:"state"`
-	// Input is the normalized input, omitted once retention has redacted it.
-	Input  map[string]any `json:"input,omitempty"`
-	Output *TaskOutput    `json:"output,omitempty"`
-	// ErrorCode is one of the nine ErrorCode constants. Branch on it.
+	// Input is the submitted input, present only while it is retained.
+	Input map[string]any `json:"input,omitempty"`
+	// Output is present only for a succeeded task whose outputs are retained
+	// and not purged. "Terminal" and "downloadable" are separate facts: check
+	// Output and ContentState.
+	Output *TaskOutput `json:"output,omitempty"`
+	// ErrorCode is open-ended; see ErrorCodeReviewPending and
+	// ErrorCodeSubmissionRejected. Treat unknown values as a generic failure.
 	ErrorCode string `json:"errorCode,omitempty"`
-	// ErrorMessage explains the failure in English. It may carry the model
-	// service's own wording, with identifiers removed. Do not parse it.
+	// ErrorMessage explains the failure in English. Do not parse it.
 	ErrorMessage string `json:"errorMessage,omitempty"`
-	// Cost is a decimal USD string: the final charge once Settled is true, and
-	// the held estimate before that.
-	//
-	// A failed or expired task normally releases its hold in full, with one
-	// exception: on a model
-	// whose page states that content-policy refusals are billed, a task that
-	// fails with ErrorCodeContentRejected settles at the accepted estimate.
-	// Read Cost once Settled is true instead of assuming a failure was free.
+	// Cost is a decimal USD string: the reservation while Settled is false,
+	// and the final charge once Settled is true. Never present an unsettled
+	// Cost as the amount charged.
 	Cost    string `json:"cost"`
 	Settled bool   `json:"settled"`
 
-	CreatedAt        time.Time      `json:"createdAt"`
-	DeadlineAt       *time.Time     `json:"deadlineAt,omitempty"`
-	CompletedAt      *time.Time     `json:"completedAt,omitempty"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	DeadlineAt  *time.Time `json:"deadlineAt,omitempty"`
+	CompletedAt *time.Time `json:"completedAt,omitempty"`
+	// ContentState is present, expired or purged.
 	ContentState     string         `json:"contentState,omitempty"`
 	ContentRemovedBy string         `json:"contentRemovedBy,omitempty"`
 	PurgedAt         *time.Time     `json:"purgedAt,omitempty"`
@@ -603,7 +525,22 @@ func (t *Task) InFlight() bool {
 	return t.State == StateQueued || t.State == StateRunning
 }
 
-// ReadyAssets returns the artefacts that have a usable URL right now.
+// UnderReview reports a submission that is still being verified. The task
+// exists and is not a failure: keep the ID, keep polling, never resubmit.
+func (t *Task) UnderReview() bool {
+	return t.InFlight() && t.ErrorCode == ErrorCodeReviewPending
+}
+
+// Err returns a *TaskFailedError when the task ended in any state other than
+// succeeded, and nil while it is in flight or after it succeeded.
+func (t *Task) Err() error {
+	if t == nil || t.InFlight() || t.State == StateSucceeded {
+		return nil
+	}
+	return &TaskFailedError{Task: t}
+}
+
+// ReadyAssets returns the outputs that have a usable URL right now.
 func (t *Task) ReadyAssets() []Asset {
 	if t == nil || t.Output == nil {
 		return nil
@@ -617,8 +554,8 @@ func (t *Task) ReadyAssets() []Asset {
 	return ready
 }
 
-// HasPendingAssets reports whether an artefact is still being copied. A task
-// can be succeeded with its files not yet linkable.
+// HasPendingAssets reports whether an output is still pending. A task can be
+// succeeded with its files not yet linkable.
 func (t *Task) HasPendingAssets() bool {
 	if t == nil || t.Output == nil {
 		return false
@@ -631,59 +568,56 @@ func (t *Task) HasPendingAssets() bool {
 	return false
 }
 
-// PurgeResult reports what PurgeTask destroyed.
+// PurgeResult reports what PurgeTask removed.
 type PurgeResult struct {
 	TaskID string `json:"taskId"`
-	// ContentState is purged after a successful destroy and on every repeat.
+	// ContentState is purged after a successful purge and on every repeat.
 	ContentState string `json:"contentState"`
-	// PurgedAt is the time of the first destroy, not of this call.
+	// PurgedAt is the time of the first purge, not of this call.
 	PurgedAt         *time.Time `json:"purgedAt,omitempty"`
 	ContentRemovedBy string     `json:"contentRemovedBy,omitempty"`
-	// BillingRetained is always true. Destroying content never touches the
-	// ledger, the charged amount or anything else the spend record is made of.
+	// BillingRetained is always true: purging content never touches billing
+	// records.
 	BillingRetained bool `json:"billingRetained"`
-	// MediaDeletionPending is true while the background sweep is still
-	// removing the stored objects, which takes about a minute.
+	// MediaDeletionPending is true while stored objects are still being
+	// removed in the background.
 	MediaDeletionPending bool `json:"mediaDeletionPending"`
 }
 
-// UploadTicket is a presigned slot for exactly one file of a declared size.
+// UploadTicket is a presigned slot for exactly one file.
 type UploadTicket struct {
 	FileID string `json:"fileId"`
-	// Key is a compatibility alias of the final URI and is unusable until the
-	// commit succeeds. Put UploadedFile.URI in task input, never this.
+	// Key is the final URI and is unusable until the commit succeeds. Put
+	// UploadedFile.URI in task input, never this.
 	Key       string `json:"key"`
 	UploadURL string `json:"uploadUrl"`
 	Method    string `json:"method"`
 	// Headers must be forwarded to the PUT exactly as given.
 	Headers map[string]string `json:"headers"`
-	// ExpiresAt is about twenty minutes out and covers the PUT and the commit
-	// together. Ask for a ticket right before uploading, not in advance.
+	// ExpiresAt is when the upload URL stops working. Ask for a ticket right
+	// before uploading, not in advance.
 	ExpiresAt time.Time `json:"expiresAt"`
 	// MaxBytes is the authoritative ceiling for this upload.
 	MaxBytes int64 `json:"maxBytes"`
 }
 
-// UploadedFile is a committed file, ready to be referenced by a task.
+// UploadedFile is a committed (or imported) file, ready to be referenced by a
+// task.
 type UploadedFile struct {
-	FileID string `json:"fileId"`
-	Status string `json:"status"`
-	Bytes  int64  `json:"bytes"`
-	// ContentType is what the server verified, which may differ from what you
-	// declared; if it does, the commit fails with code 40003 instead.
+	FileID      string `json:"fileId"`
+	Status      string `json:"status"`
+	Bytes       int64  `json:"bytes"`
 	ContentType string `json:"contentType"`
 	SHA256      string `json:"sha256"`
 	// URI is the sparkray://f/fil_... value to put in task input. Use this one,
 	// not the upload URL, not a storage key, not the bare file ID.
-	URI       string    `json:"uri"`
+	URI string `json:"uri"`
+	// ExpiresAt is when the temporary upload is removed (at most 24 hours).
 	ExpiresAt time.Time `json:"expiresAt"`
-	// DurationSeconds is a decimal string, present for audio and video.
-	DurationSeconds string `json:"durationSeconds,omitempty"`
-	Width           int    `json:"width,omitempty"`
-	Height          int    `json:"height,omitempty"`
 }
 
 // DownloadTicket is a fresh signed link to one output of a finished task.
+// The URL is short-lived: never persist it and never write it to a log.
 type DownloadTicket struct {
 	Key       string    `json:"key"`
 	URL       string    `json:"url"`
@@ -701,7 +635,8 @@ type Options struct {
 	// APIKey defaults to the SPARKRAY_API_KEY environment variable. Keep it
 	// server-side; it is a bearer credential for your balance.
 	APIKey string
-	// BaseURL defaults to APIBaseURL.
+	// BaseURL is the API origin and defaults to APIBaseURL. A trailing /api/v1
+	// (the form 0.1 took) is accepted and removed.
 	BaseURL string
 	// HTTPClient defaults to a client with no timeout of its own, because
 	// every request here already carries a context deadline.
@@ -710,8 +645,8 @@ type Options struct {
 	RequestTimeout time.Duration
 	UploadTimeout  time.Duration
 	WaitTimeout    time.Duration
-	// MaxRetries is the number of extra attempts a replayable request gets.
-	// Set it to -1 to disable retries entirely.
+	// MaxRetries is the number of extra attempts a retry-safe request gets
+	// (DefaultMaxRetries). Set it to -1 to disable retries entirely.
 	MaxRetries int
 
 	// Now and Rand exist for deterministic tests.
@@ -721,7 +656,7 @@ type Options struct {
 	Sleep func(ctx context.Context, d time.Duration) error
 }
 
-// Client calls the SparkRay task surface. It is safe for concurrent use.
+// Client calls the SparkRay API. It is safe for concurrent use.
 type Client struct {
 	apiKey         string
 	baseURL        string
@@ -759,10 +694,12 @@ func New(opts Options) (*Client, error) {
 	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopback(parsed.Hostname())) {
 		return nil, fmt.Errorf("sparkray: BaseURL must use HTTPS; HTTP is allowed only for loopback, got %q", base)
 	}
+	base = strings.TrimRight(base, "/")
+	base = strings.TrimSuffix(base, "/api/v1")
 
 	client := &Client{
 		apiKey:         key,
-		baseURL:        strings.TrimRight(base, "/"),
+		baseURL:        base,
 		httpClient:     opts.HTTPClient,
 		requestTimeout: opts.RequestTimeout,
 		uploadTimeout:  opts.UploadTimeout,
@@ -780,9 +717,6 @@ func New(opts Options) (*Client, error) {
 	}
 	if client.uploadTimeout <= 0 {
 		client.uploadTimeout = DefaultUploadTimeout
-	}
-	if client.waitTimeout <= 0 {
-		client.waitTimeout = DefaultWaitTimeout
 	}
 	if client.maxRetries == 0 {
 		client.maxRetries = DefaultMaxRetries
@@ -803,30 +737,28 @@ func New(opts Options) (*Client, error) {
 	return client, nil
 }
 
-// ListModelsOptions filters the catalogue. A zero field means "do not filter".
+// ── Models ──────────────────────────────────────────────────────────────
+
+// ListModelsOptions filters the catalogue. A zero field means "do not
+// filter". The values are passed to the catalogue as given.
 type ListModelsOptions struct {
 	// Modality is image, video, audio or text.
 	Modality string
 	// Provider is the model's creator.
 	Provider string
-	// Task is an exact task, for example text-to-image or text-to-speech.
-	// "edit" is the one alias: it selects every endpoint published with the
-	// .../edit suffix, which covers both image-to-image and the single-purpose
-	// image-edit tools, while "image-to-image" selects only the former.
+	// Task is an exact task, for example text-to-image.
 	Task string
 	// Search matches names and descriptions.
 	Search string
-	// IncludeSchema adds each model's input JSON Schema, which is what you
-	// need to build or validate an input. It makes the response much larger.
+	// IncludeSchema adds each model's input JSON Schema. It makes the
+	// response much larger.
 	IncludeSchema bool
-	// IncludeExamples adds inputs that already validate against that schema —
-	// the fastest way to get a first call working.
+	// IncludeExamples adds inputs that already validate against that schema.
 	IncludeExamples bool
 }
 
-// ListModels returns every model this API key may call, with the prices that
-// apply to this account. Enabled and Available must both be true before a
-// model is callable.
+// ListModels returns the catalogue rows, with prices, that this API key can
+// see. It needs no key capability.
 func (c *Client) ListModels(ctx context.Context, opts ListModelsOptions) (*ModelList, error) {
 	query := url.Values{}
 	for name, value := range map[string]string{
@@ -845,240 +777,174 @@ func (c *Client) ListModels(ctx context.Context, opts ListModelsOptions) (*Model
 	if opts.IncludeExamples {
 		query.Set("includeExamples", "1")
 	}
-
-	path := "/models"
-	if encoded := query.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
 	out := &ModelList{}
-	if err := c.do(ctx, request{method: http.MethodGet, path: path, replayable: true, out: out}); err != nil {
+	if err := c.do(ctx, request{method: http.MethodGet, path: withQuery("/api/v1/models", query), replayable: true, out: out}); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// GetModel reads one model, always including its input schema.
+// GetModel reads one model with its input schema and pricing detail.
 //
-// A model identifier contains slashes, so it is escaped into a single path
-// segment here; sending them raw would address a different resource.
+// A model identifier contains slashes and travels as path segments: each
+// segment is escaped on its own and the slashes stay.
 func (c *Client) GetModel(ctx context.Context, model string) (*Model, error) {
-	if strings.TrimSpace(model) == "" {
-		return nil, errors.New("sparkray: model is required")
+	path, err := modelPath(model)
+	if err != nil {
+		return nil, err
 	}
 	out := &Model{}
-	path := "/models/" + url.PathEscape(model)
-	if err := c.do(ctx, request{method: http.MethodGet, path: path, replayable: true, out: out}); err != nil {
+	if err := c.do(ctx, request{method: http.MethodGet, path: "/api/v1/models/" + path, replayable: true, out: out}); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// Quote prices one exact request for five minutes without creating a task,
-// holding funds or starting anything. It runs the same validation and
-// admission rules as CreateTask, so it is also the cheapest way to find out
-// that an input is wrong.
+// ListModelIDs lists the model IDs this key can call (GET /v1/models): no
+// prices, no schemas. It needs no key capability and spends nothing, which
+// makes it the cheapest check that a key and the network work.
+func (c *Client) ListModelIDs(ctx context.Context) (*ModelIDList, error) {
+	out := &ModelIDList{}
+	if err := c.do(ctx, request{method: http.MethodGet, path: "/v1/models", dialect: unifiedSurface, replayable: true, out: out}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func modelPath(model string) (string, error) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return "", errors.New("sparkray: model is required")
+	}
+	segments := strings.Split(model, "/")
+	for i, segment := range segments {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", fmt.Errorf("sparkray: model %q is not a valid identifier", model)
+		}
+		segments[i] = url.PathEscape(segment)
+	}
+	return strings.Join(segments, "/"), nil
+}
+
+// ── Tasks ───────────────────────────────────────────────────────────────
+
+// Quote prices one exact request without creating a task, holding funds or
+// starting anything. It is free and read-only. The answer is an estimate, not
+// a locked price; check it with CheckQuote, or let CreateTaskGuarded do the
+// whole quote → check → create sequence.
 //
-// Pass the returned QuoteID and EstimatedCost to CreateTask to refuse a price
-// that moved in the meantime.
+// Only Model and Input are sent. A 503 is ErrPricingUnavailable: retry later,
+// and never substitute a catalogue list price.
 func (c *Client) Quote(ctx context.Context, input CreateTaskInput) (*Quote, error) {
 	if strings.TrimSpace(input.Model) == "" {
 		return nil, errors.New("sparkray: input.Model is required")
 	}
-	if len(input.Input) == 0 {
-		return nil, errors.New("sparkray: input.Input is required")
-	}
-	// Send only the three fields that are priced: passing the previous quoteId and expectedCost
-	// back would be asking "quote me at this old price", while a quote exists precisely to discover
-	// that the price moved.
-	body := CreateTaskInput{Model: input.Model, Input: input.Input, CallBackURL: input.CallBackURL}
+	body := struct {
+		Model string         `json:"model"`
+		Input map[string]any `json:"input"`
+	}{Model: input.Model, Input: input.wire().Input}
 	out := &Quote{}
 	// A quote creates no task and holds no funds, so retrying is safe.
-	if err := c.do(ctx, request{method: http.MethodPost, path: "/jobs/quote", body: body, replayable: true, out: out}); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// CreateTaskOptions carries the optional header that accompanies a submission.
-type CreateTaskOptions struct {
-	// RetentionSeconds, when non-nil, shortens how long this task's outputs
-	// and its stored request text are kept. It can only shorten: the effective
-	// value is the smallest of this, the account setting and the platform
-	// maximum, and the result is reported back in Task.Retention.
-	//
-	// It is a pointer because 0 is a meaningful value — it means the outputs
-	// go as soon as the task reaches a terminal state — so it must not be what
-	// an empty options struct sends.
-	RetentionSeconds *int
-
-	// WaitSeconds, when non-nil, asks the service to hold the connection open
-	// for that many seconds waiting for the task to finish, so the common case
-	// needs no polling loop at all. Finishing inside the budget fills
-	// CreateTaskResult.Task with the complete record; running out of it
-	// returns the ordinary acceptance and you poll from there.
-	//
-	// **It is an optimisation, not a guarantee.** Nothing about setting it
-	// makes the result terminal, and code written as though it does breaks on
-	// the first generation slower than the budget.
-	//
-	// The value is sent exactly as given. The service clamps anything above
-	// its ceiling and **ignores** — rather than rejects — a value that is not
-	// a positive integer, on the reasoning that a typo in an optimisation
-	// parameter should not fail a generation that would otherwise succeed. So
-	// no ceiling is enforced here: a copy of the platform's number would be a
-	// constant that can go stale without anything saying so, exactly as with
-	// RetentionSeconds.
-	//
-	// It is a pointer for the same reason RetentionSeconds is: so that an
-	// empty options struct sends no parameter at all.
-	//
-	// Setting it also lifts this one request's own deadline to cover the wait,
-	// because the ordinary per-request budget is shorter than the service's
-	// ceiling — see CreateTask.
-	WaitSeconds *int
-}
-
-// NewIdempotencyKey mints a key with enough entropy that two submissions never
-// collide. Store it next to your own record of the job before you send it: the
-// point of the key is to be available again after the crash that lost the
-// response.
-func NewIdempotencyKey() (string, error) {
-	buf := make([]byte, 16)
-	if _, err := cryptorand.Read(buf); err != nil {
-		return "", fmt.Errorf("sparkray: generating an idempotency key: %w", err)
-	}
-	return "sparkray-" + hex.EncodeToString(buf), nil
-}
-
-// CreateTask submits a generation and returns as soon as it is accepted.
-//
-// Acceptance is not completion. The returned state is queued; read the outcome
-// back with GetTask or WaitForTerminal. EstimatedCost is held, not charged,
-// and it is also the ceiling: the settled charge can only be lower.
-//
-// CreateTaskOptions.WaitSeconds asks the service to hold the connection open
-// until the task finishes, which saves the first poll on quick models. When it
-// pays off the complete record arrives in CreateTaskResult.Task; when it does
-// not, Task is nil and nothing else changes. **Check for nil.** A wait that
-// runs out is the ordinary case, not an error, and the task is still running.
-//
-// A wait also gets its own deadline for this one request, because the default
-// per-request budget is shorter than the service's wait ceiling and would
-// otherwise cut off a response that was on its way — turning a working
-// optimisation into a retry storm that ends in a misleading timeout.
-//
-// idempotencyKey is required by this client even though the contract allows it
-// to be omitted, because the automatic resend on a network fault is only sound
-// when it exists. Without a key, a request that times out leaves you unable to
-// tell an accepted task from a lost one, and the obvious reaction — send it
-// again — is a second generation and a second charge. Reuse the same value for
-// every attempt at the same logical submission: for 24 hours, and for this API
-// key, a repeat returns the original task instead of creating another.
-func (c *Client) CreateTask(
-	ctx context.Context,
-	input CreateTaskInput,
-	idempotencyKey string,
-	opts CreateTaskOptions,
-) (*CreateTaskResult, error) {
-	if strings.TrimSpace(input.Model) == "" {
-		return nil, errors.New("sparkray: input.Model is required")
-	}
-	if len(input.Input) == 0 {
-		return nil, errors.New("sparkray: input.Input is required")
-	}
-	key := strings.TrimSpace(idempotencyKey)
-	if key == "" {
-		return nil, errors.New("sparkray: an Idempotency-Key is required; see NewIdempotencyKey")
-	}
-
-	headers := map[string]string{"Idempotency-Key": key}
-	if opts.RetentionSeconds != nil {
-		// Reject negatives only. The upper bound is deliberately not enforced locally: that is
-		// the platform's number, and copying it into the client buries a constant that will
-		// expire, so once the server relaxes it we would reject a value the user could have used.
-		// Anything over the limit is clamped server-side, and the effective value is read back
-		// from Task.Retention. The TypeScript, Python, PHP and Java clients all agree.
-		if *opts.RetentionSeconds < 0 {
-			return nil, errors.New("sparkray: RetentionSeconds must not be negative")
-		}
-		headers["X-SparkRay-Retention"] = strconv.Itoa(*opts.RetentionSeconds)
-	}
-
-	path := "/jobs/createTask"
-	// A synchronous wait gets a budget of its own, separate from the ordinary request budget.
-	// Without this, any wait longer than requestTimeout (30 seconds by default, against a server
-	// limit of 60) is bound to time out in our own hands: measured with a 50ms per-attempt timeout
-	// against a server holding for 200ms, it degrades into 4 requests over 3.9 seconds ending in
-	// "context deadline exceeded" - a phrase that points at the network when the truth is that this
-	// client hung up on a response that was on its way, while the task keeps running and keeps
-	// being billed. uploadTimeout is broken out for the same reason.
-	timeout := time.Duration(0)
-	if opts.WaitSeconds != nil {
-		// Negatives only; no upper bound - see CreateTaskOptions.WaitSeconds for why.
-		if *opts.WaitSeconds < 0 {
-			return nil, errors.New("sparkray: WaitSeconds must not be negative")
-		}
-		path += "?" + url.Values{"wait": []string{strconv.Itoa(*opts.WaitSeconds)}}.Encode()
-		// Add one ordinary budget for the round trip itself, or a server that uses its full wait
-		// leaves us sitting exactly on the boundary.
-		timeout = time.Duration(*opts.WaitSeconds)*time.Second + c.requestTimeout
-	}
-
-	// The two status codes return two different shapes (200 a complete task record, 202 an
-	// acceptance receipt), so take the raw bytes first and decide how to decode once the status is
-	// known.
-	var data json.RawMessage
-	var status int
 	if err := c.do(ctx, request{
-		method:  http.MethodPost,
-		path:    path,
-		body:    input,
-		headers: headers,
-		// Automatic retry is only safe under an idempotency key: the server folds a repeated key
-		// back onto the original task, so one piece of network turbulence does not become a second
-		// generation and a second charge.
-		replayable: true,
-		out:        &data,
-		timeout:    timeout,
-		status:     &status,
+		method: http.MethodPost, path: "/api/v1/jobs/quote", body: body,
+		replayable: true, out: out, op: opQuote,
 	}); err != nil {
 		return nil, err
 	}
-
-	out := &CreateTaskResult{}
-	if err := json.Unmarshal(data, out); err != nil {
-		return nil, fmt.Errorf("sparkray: decoding the %s response: %w", path, err)
-	}
-	if status == http.StatusOK {
-		// A 200 only appears when the wait reached a terminal state, and its body is the same task
-		// record recordInfo returns. Note that terminal does not mean successful - failed, canceled
-		// and expired are terminal too; read Task.State.
-		task := &Task{}
-		if err := json.Unmarshal(data, task); err != nil {
-			return nil, fmt.Errorf("sparkray: decoding the %s task record: %w", path, err)
-		}
-		// Do not attach a still-running record to Task. The contract says a 200 is necessarily
-		// terminal, so this should never trigger; but Task promises "a complete terminal record"
-		// to the outside world, and hanging a queued record on it makes that promise false - and
-		// callers use exactly that field to decide whether to keep polling. Leaving it nil costs
-		// one extra poll; getting it wrong hands over an in-flight task as a finished one.
-		if !task.InFlight() {
-			out.Task = task
-		}
-	}
 	return out, nil
 }
 
-// GetTask reads one task created by this API key. An unknown task, another
-// account's task and a sibling key's task are all a 404; the three cases are
-// deliberately indistinguishable.
+// NewIdempotencyKey mints a random UUID v4. Store it next to your own record
+// of the job before you send it: the point of the key is to be available again
+// after the crash that lost the response.
+func NewIdempotencyKey() (string, error) {
+	var b [16]byte
+	if _, err := cryptorand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("sparkray: generating an idempotency key: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+// resolveIdempotencyKey returns the caller's key, or a fresh one when it is
+// empty.
+func resolveIdempotencyKey(given string, limit int) (string, error) {
+	key := strings.TrimSpace(given)
+	if key == "" {
+		return NewIdempotencyKey()
+	}
+	if len(key) > limit {
+		return "", fmt.Errorf("sparkray: the idempotency key is %d characters; the limit is %d", len(key), limit)
+	}
+	if strings.ContainsAny(key, "\r\n") {
+		return "", errors.New("sparkray: the idempotency key must not contain line breaks")
+	}
+	return key, nil
+}
+
+// CreateTask submits a generation (POST /v1/tasks) and returns as soon as it
+// is accepted. **It is a paid call** and does not check the price first; use
+// CreateTaskGuarded or Run for the quote → check → create sequence.
+//
+// Acceptance is not completion. The returned state is queued or running; read
+// the outcome back with GetTask or WaitForTerminal. EstimatedCost is held, not
+// charged.
+//
+// Every create carries an Idempotency-Key. Leave idempotencyKey empty and a
+// fresh UUID is minted for this one logical create; pass your own (see
+// NewIdempotencyKey) to be able to repeat the create after an ambiguous
+// failure, for example across a process restart. Either way the same key is
+// reused for every automatic retry, so a timeout, a reset connection or a 5xx
+// never creates a second task: the server answers a repeated key with the
+// original task. The same key with a different request is
+// ErrIdempotencyConflict; a changed request needs a new key.
+func (c *Client) CreateTask(ctx context.Context, input CreateTaskInput, idempotencyKey string) (*CreateTaskResult, error) {
+	if strings.TrimSpace(input.Model) == "" {
+		return nil, errors.New("sparkray: input.Model is required")
+	}
+	if input.ExpectedCost != "" {
+		if nanos, err := parseNanoUSD(input.ExpectedCost); err != nil || nanos <= 0 {
+			return nil, fmt.Errorf("sparkray: ExpectedCost must be a positive decimal USD amount, got %q", input.ExpectedCost)
+		}
+	}
+	key, err := resolveIdempotencyKey(idempotencyKey, maxIdempotencyKeyLength)
+	if err != nil {
+		return nil, err
+	}
+	out := &CreateTaskResult{}
+	if err := c.do(ctx, request{
+		method:  http.MethodPost,
+		path:    "/v1/tasks",
+		dialect: unifiedSurface,
+		body:    input.wire(),
+		headers: map[string]string{"Idempotency-Key": key},
+		// Safe to resend: the server folds a repeated key back onto the original task.
+		replayable: true,
+		out:        out,
+		op:         opCreate,
+	}); err != nil {
+		return nil, err
+	}
+	if out.TaskID == "" {
+		out.TaskID = out.ID
+	}
+	out.IdempotencyKey = key
+	return out, nil
+}
+
+// GetTask reads one task created by this API key (GET /v1/tasks/{taskId}). An
+// unknown task and another key's task are both ErrNotFound.
 func (c *Client) GetTask(ctx context.Context, taskID string) (*Task, error) {
-	if strings.TrimSpace(taskID) == "" {
-		return nil, errors.New("sparkray: taskID is required")
+	id, err := requireID(taskID, "taskID")
+	if err != nil {
+		return nil, err
 	}
 	out := &Task{}
-	path := "/jobs/recordInfo?" + url.Values{"taskId": []string{taskID}}.Encode()
-	if err := c.do(ctx, request{method: http.MethodGet, path: path, replayable: true, out: out}); err != nil {
+	if err := c.do(ctx, request{
+		method: http.MethodGet, path: "/v1/tasks/" + url.PathEscape(id),
+		dialect: unifiedSurface, replayable: true, out: out,
+	}); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -1086,38 +952,44 @@ func (c *Client) GetTask(ctx context.Context, taskID string) (*Task, error) {
 
 // WaitOptions tunes WaitForTerminal. Every zero field takes its default.
 type WaitOptions struct {
-	// Timeout is the local bound on the whole wait, DefaultWaitTimeout by
-	// default. It is not a service level.
+	// Timeout is the local bound on the whole wait. By default the wait ends
+	// at the task's deadlineAt plus TaskDeadlineGrace (DefaultWaitTimeout
+	// until the first poll reports deadlineAt). It is not a service level.
 	Timeout time.Duration
 	// Interval is the first gap between polls, DefaultPollInterval by default.
 	Interval time.Duration
 	// MaxInterval caps how far that gap grows, MaxPollInterval by default.
 	MaxInterval time.Duration
-	// AcceptPendingAssets returns a terminal task even when its artefacts are
-	// still being copied into our storage, so they have no URL yet. Leave it
-	// false to get back a record you can actually download from.
+	// AcceptPendingAssets returns a terminal task even when its outputs are
+	// still pending, so they have no URL yet. Leave it false to get back a
+	// record you can actually download from.
 	AcceptPendingAssets bool
 }
 
 // WaitForTerminal polls a task until it stops being queued or running, backing
-// off between reads.
+// off between reads, and returns the terminal record. A failed, expired or
+// canceled task is returned with a nil error; call Task.Err to turn it into a
+// *TaskFailedError (Run does).
 //
-// Terminal is defined as "neither of the two in-flight states" rather than as
-// a list of the four known endings. A client that enumerates the endings will
-// either loop forever or reject a real answer the day a new one is added, and
-// that failure arrives silently. The four endings today are "succeeded",
-// "failed", "canceled" and "expired"; only "succeeded" carries a result.
+// A task under review (ErrorCodeReviewPending) is still in flight and is
+// polled like any other. Transient poll failures — network errors, 429 and
+// 5xx — are retried inside the same timeout; an answer such as 404 ends the
+// wait at once.
 //
-// A local timeout is not a verdict: it returns *WaitTimeoutError, and the
-// generation is still running on our side. Keep the task ID and reconcile it
-// later, or use a callback URL instead of waiting.
+// A local timeout is not a verdict: it returns *WaitTimeoutError carrying the
+// task ID, and the task keeps running and is billed normally. Resume polling
+// with that ID; never resubmit.
 func (c *Client) WaitForTerminal(ctx context.Context, taskID string, opts WaitOptions) (*Task, error) {
-	if strings.TrimSpace(taskID) == "" {
-		return nil, errors.New("sparkray: taskID is required")
+	if _, err := requireID(taskID, "taskID"); err != nil {
+		return nil, err
 	}
 	timeout := opts.Timeout
+	followDeadline := timeout <= 0 && c.waitTimeout <= 0
 	if timeout <= 0 {
 		timeout = c.waitTimeout
+	}
+	if timeout <= 0 {
+		timeout = DefaultWaitTimeout
 	}
 	interval := opts.Interval
 	if interval <= 0 {
@@ -1128,8 +1000,14 @@ func (c *Client) WaitForTerminal(ctx context.Context, taskID string, opts WaitOp
 		maxInterval = MaxPollInterval
 	}
 
+	var cancels []context.CancelFunc
+	defer func() {
+		for _, cancel := range cancels {
+			cancel()
+		}
+	}()
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	cancels = append(cancels, cancel)
 
 	lastState := ""
 	for {
@@ -1138,19 +1016,25 @@ func (c *Client) WaitForTerminal(ctx context.Context, taskID string, opts WaitOp
 			if fatal := c.waitError(ctx, waitCtx, taskID, timeout, lastState, err); fatal != nil {
 				return nil, fatal
 			}
-			// This attempt timed out, but budget remains - keep polling rather than treating it
-			// as a verdict.
 		} else {
 			lastState = task.State
 			if !task.InFlight() && (opts.AcceptPendingAssets || !task.HasPendingAssets()) {
 				return task, nil
 			}
+			if followDeadline && task.DeadlineAt != nil {
+				// The default bound follows the task's own deadline once it is known.
+				end := task.DeadlineAt.Add(TaskDeadlineGrace)
+				if floor := time.Now().Add(2 * maxInterval); end.Before(floor) {
+					end = floor
+				}
+				next, cancelNext := context.WithDeadline(ctx, end)
+				cancels = append(cancels, cancelNext)
+				waitCtx = next
+				timeout = time.Until(end).Round(time.Second)
+				followDeadline = false
+			}
 		}
 		if err := c.sleep(waitCtx, c.jitter(interval)); err != nil {
-			// Failing to sleep means the wait context has ended, and continuing here would turn
-			// this into a busy loop. On this path waitError can only hit the first two cases; if a
-			// caller's custom Sleep somehow lands it in the third, report it as a local timeout
-			// anyway, because that error at least carries the taskID.
 			if fatal := c.waitError(ctx, waitCtx, taskID, timeout, lastState, err); fatal != nil {
 				return nil, fatal
 			}
@@ -1165,23 +1049,11 @@ func (c *Client) WaitForTerminal(ctx context.Context, taskID string, opts WaitOp
 // waitError classifies a failed poll. It returns the error to give up with, or
 // nil when the wait still has budget and should simply poll again.
 //
-// Three cases hide behind one failed GetTask, and they are not interchangeable:
-//
-//   - the caller cancelled. That is the caller's own error; hand it back
-//     unchanged.
-//   - our local wait budget ran out. That is *WaitTimeoutError, which carries
-//     the task ID — the only thing that lets the caller reconcile a generation
-//     that is still running and still being charged for.
-//   - **one poll** timed out while the budget is still alive. This is not a
-//     verdict on anything. Returning it would end a ten minute wait over a
-//     thirty second blip, and it would end it with a bare transport error that
-//     has no TaskID field on it, at the exact moment the caller most needs the
-//     task ID. So it returns nil and the loop polls again; when the budget does
-//     run out, the second case reports it properly.
-//
-// The third case is what Python and Java were missing on 2026-09-20. This
-// client had the machinery to tell the first two apart and fell through to the
-// bare error on the third.
+//   - the caller cancelled: hand their own error back unchanged.
+//   - the local wait budget ran out: *WaitTimeoutError, carrying the task ID.
+//   - one poll failed transiently (timeout, network, 429, 5xx) while budget
+//     remains: poll again.
+//   - anything else is an answer from the server (404, 401, 403 …): return it.
 func (c *Client) waitError(
 	ctx context.Context,
 	waitCtx context.Context,
@@ -1190,232 +1062,226 @@ func (c *Client) waitError(
 	lastState string,
 	err error,
 ) error {
-	switch {
-	case ctx.Err() != nil:
-		return err
-	case errors.Is(waitCtx.Err(), context.DeadlineExceeded):
-		return &WaitTimeoutError{TaskID: taskID, Timeout: timeout, LastState: lastState}
-	case errors.Is(err, context.DeadlineExceeded):
-		// One polling attempt timed out. Budget remains, so this is not a verdict.
-		//
-		// Swallow timeouts only, never answers from the server: 404, 401 and 40004 are verdicts
-		// from upstream, and polling them repeatedly would merely stretch an explicit rejection
-		// into ten minutes of silence. The Python and Java clients agree.
-		return nil
-	default:
+	if ctx.Err() != nil {
 		return err
 	}
+	if waitCtx.Err() != nil {
+		return &WaitTimeoutError{TaskID: taskID, Timeout: timeout, LastState: lastState}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
+	var transport *transportError
+	if errors.As(err, &transport) {
+		return nil
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.Retryable() {
+		return nil
+	}
+	return err
 }
 
-// RetryTask creates a new task from a failed or expired one. The source task
-// is never modified, and the current schema, price, permissions and balance
-// are all evaluated again — a retry can cost a different amount, or be refused
-// outright.
-//
-// The source must be terminal and settled; retrying too early returns 409, and
-// retrying a succeeded task returns 404 with no way to tell it from a task
-// that was never there. Retention is inherited from the source, so one family
-// of tasks never ends up with two different expiry times.
+// RetryOptions tunes RetryTaskWith.
+type RetryOptions struct {
+	// IdempotencyKey defaults to a fresh UUID for this one logical retry and
+	// is reused across the client's own resends. At most 200 characters.
+	IdempotencyKey string
+	// ExpectedCost, when set, must be a positive decimal USD amount; the
+	// server refuses the retry (ErrPriceChanged) rather than reserve more.
+	ExpectedCost string
+}
+
+// RetryTask creates a NEW paid task from the retained request of a task this
+// key created. The source task is not modified; current pricing and
+// permissions apply. See RetryTaskWith.
 func (c *Client) RetryTask(ctx context.Context, taskID, idempotencyKey string) (*RetryTaskResult, error) {
-	if strings.TrimSpace(taskID) == "" {
-		return nil, errors.New("sparkray: taskID is required")
+	return c.RetryTaskWith(ctx, taskID, RetryOptions{IdempotencyKey: idempotencyKey})
+}
+
+// RetryTaskWith is RetryTask with an optional expectedCost guard. A source
+// that cannot be retried is a 409 with Reason ReasonRetryUnavailable or
+// ReasonRetryInBatch.
+func (c *Client) RetryTaskWith(ctx context.Context, taskID string, opts RetryOptions) (*RetryTaskResult, error) {
+	id, err := requireID(taskID, "taskID")
+	if err != nil {
+		return nil, err
 	}
-	key := strings.TrimSpace(idempotencyKey)
-	if key == "" {
-		return nil, errors.New("sparkray: an Idempotency-Key is required; see NewIdempotencyKey")
+	if opts.ExpectedCost != "" {
+		if nanos, err := parseNanoUSD(opts.ExpectedCost); err != nil || nanos <= 0 {
+			return nil, fmt.Errorf("sparkray: ExpectedCost must be a positive decimal USD amount, got %q", opts.ExpectedCost)
+		}
+	}
+	key, err := resolveIdempotencyKey(opts.IdempotencyKey, maxRetryKeyLength)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]string{"taskId": id}
+	if opts.ExpectedCost != "" {
+		body["expectedCost"] = opts.ExpectedCost
 	}
 	out := &RetryTaskResult{}
 	if err := c.do(ctx, request{
 		method:     http.MethodPost,
-		path:       "/jobs/retry",
-		body:       map[string]string{"taskId": taskID},
+		path:       "/api/v1/jobs/retry",
+		body:       body,
 		headers:    map[string]string{"Idempotency-Key": key},
 		replayable: true,
 		out:        out,
+		op:         opCreate,
 	}); err != nil {
 		return nil, err
 	}
+	out.IdempotencyKey = key
 	return out, nil
 }
 
-// PurgeTask destroys a finished task's stored content: the generated objects,
-// the result payload and the request text including the prompt.
-//
-// It destroys content, not the spend record. The ledger, the charged amount,
-// the model, the state, the timestamps and the request ID all remain, which is
-// what BillingRetained says out loud on the way back.
-//
-// Unlike the other write endpoints this one reads no Idempotency-Key header:
-// the task ID is the idempotency key, so a repeat after a timeout is safe and
-// returns the original purgedAt. A queued or running task returns 400 — an
-// accepted generation cannot be stopped, so wait for it to finish first.
+// PurgeTask permanently removes a finished task's stored input and outputs
+// (DELETE /v1/tasks/{taskId}/content). Billing records stay, which
+// BillingRetained says on the way back. It is idempotent: a repeat returns
+// the original PurgedAt. It is not a cancel — there is no cancel endpoint —
+// and a task that is still queued, running, under review or unsettled
+// answers 409. Needs the purge_tasks capability.
 func (c *Client) PurgeTask(ctx context.Context, taskID string) (*PurgeResult, error) {
-	if strings.TrimSpace(taskID) == "" {
-		return nil, errors.New("sparkray: taskID is required")
+	id, err := requireID(taskID, "taskID")
+	if err != nil {
+		return nil, err
 	}
 	out := &PurgeResult{}
 	if err := c.do(ctx, request{
-		method: http.MethodPost,
-		path:   "/jobs/purge",
-		body:   map[string]string{"taskId": taskID},
-		// The server guarantees idempotency on taskId, so a transport-level retry returns the same
-		// record.
+		method:     http.MethodDelete,
+		path:       "/v1/tasks/" + url.PathEscape(id) + "/content",
+		dialect:    unifiedSurface,
 		replayable: true,
 		out:        out,
 	}); err != nil {
 		return nil, err
 	}
 	return out, nil
-}
-
-// TaskListItem is one row of task history: metadata only. There is no input,
-// no output, no signed media URL and no processing detail here — read a
-// selected task back with GetTask when you need any of that.
-type TaskListItem struct {
-	TaskID string `json:"taskId"`
-	// RequestID is the X-Request-Id of the request that created the task, so a
-	// synchronous text call made through the OpenAI, Anthropic or Gemini
-	// compatible endpoints can be matched to its charge here. Empty when none
-	// was recorded.
-	RequestID string `json:"requestId,omitempty"`
-	Model     string `json:"model"`
-	State     string `json:"state"`
-	// Cost is the final charged amount once Settled is true, and the current
-	// held estimate before that. A decimal USD string, so an unsettled row is
-	// a ceiling rather than a bill.
-	Cost       string    `json:"cost"`
-	Settled    bool      `json:"settled"`
-	CreatedAt  time.Time `json:"createdAt"`
-	DeadlineAt time.Time `json:"deadlineAt"`
-	// CompletedAt is absent while the task is still in flight.
-	CompletedAt *time.Time `json:"completedAt,omitempty"`
 }
 
 // TaskList is one page of task history.
 type TaskList struct {
-	Items   []TaskListItem `json:"items"`
-	HasMore bool           `json:"hasMore"`
-	// NextCursor is present only when HasMore is true. It is opaque: pass it
-	// back unchanged and never build one yourself.
-	NextCursor string `json:"nextCursor,omitempty"`
+	Object string `json:"object"`
+	Data   []Task `json:"data"`
+	// HasMore and NextCursor say whether another page follows. NextCursor is
+	// "" on the last page; it is opaque, so pass it back unchanged.
+	HasMore    bool   `json:"has_more"`
+	NextCursor string `json:"next_cursor"`
 }
 
 // ListTasksOptions filters task history. A zero field means "do not filter".
+// Keep every filter unchanged while following the cursor.
 type ListTasksOptions struct {
-	// From and To are UTC dates in YYYY-MM-DD form and bound a half-open
-	// interval [From, To) of at most 92 days. They are strings, not time.Time,
-	// because the contract's type here is a calendar date: turning one into an
-	// instant forces a timezone that the range does not have.
-	//
-	// Left empty the server defaults To to tomorrow in UTC and From to seven
-	// days before it — see EachTask for why that default and pagination do not
-	// mix well.
+	// Limit is the page size, 1 to 100; the server defaults to 50.
+	Limit int
+	// Cursor is the NextCursor of the previous page.
+	Cursor string
+	// State is one task state, or several separated by commas.
+	State string
+	// Model is one model ID, or several separated by commas.
+	Model string
+	// From (inclusive) and To (exclusive) bound the creation time, as RFC 3339
+	// or a UTC date YYYY-MM-DD (a date in To includes that whole day).
 	From string
 	To   string
-	// State is one of the six task states.
-	State string
-	// Model is an exact catalogue identifier or a declared alias.
-	Model string
-	// Limit is the page size, 1 to 100, defaulting to 20 on the server.
-	//
-	// The upper bound is deliberately **not** enforced here. It is the
-	// platform's number, and a copy of it in this package is a constant that
-	// can go stale without anything saying so — it would reject a page size
-	// the service had already started accepting. A value the server dislikes
-	// costs one round trip and comes back as a plain 400.
-	Limit int
-	// Cursor is the NextCursor of the previous page. Pass it through
-	// unchanged; it is opaque and constructing one yourself is meaningless.
-	Cursor string
+	// ID selects one exact task ID; Query matches an exact task or request ID.
+	ID    string
+	Query string
 }
 
-// ListTasks returns one page of this API key's task history, newest first.
-//
-// The scope is this API key alone. Tasks created by sibling keys on the same
-// account, and generations started in the web console (which use no key), are
-// not here and their absence is not a fault.
-//
-// Pages read live state rather than a frozen snapshot, so a task can move
-// between states, or settle, while you walk them.
+// ListTasks returns one page of the tasks this API key created, newest first
+// (GET /v1/tasks). Another key's tasks are never listed. An invalid filter or
+// cursor is a 400 with Reason ReasonInvalidFilter.
 func (c *Client) ListTasks(ctx context.Context, opts ListTasksOptions) (*TaskList, error) {
 	if opts.Limit < 0 {
 		return nil, errors.New("sparkray: Limit must not be negative")
 	}
 	query := url.Values{}
 	for name, value := range map[string]string{
-		"from":   opts.From,
-		"to":     opts.To,
+		"cursor": opts.Cursor,
 		"state":  opts.State,
 		"model":  opts.Model,
-		"cursor": opts.Cursor,
+		"from":   opts.From,
+		"to":     opts.To,
+		"id":     opts.ID,
+		"q":      opts.Query,
 	} {
 		if value != "" {
 			query.Set(name, value)
 		}
 	}
-	// 0 is Go's zero value, meaning "unset" rather than "give me none" - the contract's floor is 1
-	// anyway.
 	if opts.Limit > 0 {
 		query.Set("limit", strconv.Itoa(opts.Limit))
 	}
-
-	path := "/jobs"
-	if len(query) > 0 {
-		path += "?" + query.Encode()
-	}
 	out := &TaskList{}
-	// Read-only; a retry returns the same page.
-	if err := c.do(ctx, request{method: http.MethodGet, path: path, replayable: true, out: out}); err != nil {
+	if err := c.do(ctx, request{
+		method: http.MethodGet, path: withQuery("/v1/tasks", query),
+		dialect: unifiedSurface, replayable: true, out: out,
+	}); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// EachTask walks every page of ListTasks and calls fn once per task. Return
-// false from fn to stop early; the error is the first page that failed.
-//
-// Every filter is repeated unchanged on each request and only the cursor
-// moves, because that is what the contract asks for: a cursor is only
-// meaningful against the query it was issued for, and changing a filter
-// mid-walk silently produces a page that belongs to neither query.
-//
-// **Pin From and To yourself for any walk that might cross midnight UTC.**
-// With them empty the server recomputes its default window — To is tomorrow
-// in UTC — on every page, so a walk that starts at 23:59 and continues at
-// 00:01 asks two different questions and splices the answers together. Nothing
-// reports this: the pages arrive, the loop ends, and the result is quietly
-// wrong.
-func (c *Client) EachTask(ctx context.Context, opts ListTasksOptions, fn func(TaskListItem) bool) error {
+// EachTask walks every page of ListTasks, starting at opts.Cursor, and calls
+// fn once per task. Return false from fn to stop early; the error is the first
+// page that failed. Only the cursor moves between pages, and a cursor that
+// comes back twice is refused instead of looping.
+func (c *Client) EachTask(ctx context.Context, opts ListTasksOptions, fn func(Task) bool) error {
 	if fn == nil {
 		return errors.New("sparkray: fn is required")
 	}
-	for {
+	return eachPage(opts.Cursor, "task listing", func(cursor string) (string, bool, error) {
+		opts.Cursor = cursor
 		page, err := c.ListTasks(ctx, opts)
 		if err != nil {
-			return err
+			return "", false, err
 		}
-		for _, item := range page.Items {
-			if !fn(item) {
-				return nil
+		for _, task := range page.Data {
+			if !fn(task) {
+				return "", false, nil
 			}
 		}
-		// Check both: the contract says nextCursor only appears when hasMore is true, so either
-		// one saying "the end" means the end. Trusting just one leaves the other free to fail into
-		// endless paging - which keeps billing for API calls and looks like a hang.
-		if !page.HasMore || page.NextCursor == "" {
-			return nil
+		return page.NextCursor, page.HasMore, nil
+	})
+}
+
+// Tasks is EachTask as an iterator:
+//
+//	for task, err := range client.Tasks(ctx, opts) {
+//		if err != nil { return err }
+//		…
+//	}
+//
+// A failed page yields its error once and ends the iteration.
+func (c *Client) Tasks(ctx context.Context, opts ListTasksOptions) iter.Seq2[Task, error] {
+	return func(yield func(Task, error) bool) {
+		stopped := false
+		err := c.EachTask(ctx, opts, func(task Task) bool {
+			if !yield(task, nil) {
+				stopped = true
+				return false
+			}
+			return true
+		})
+		if err != nil && !stopped {
+			yield(Task{}, err)
 		}
-		opts.Cursor = page.NextCursor
 	}
 }
 
-// uploadContentTypes maps an extension to one of the accepted media types.
+// ── Media ───────────────────────────────────────────────────────────────
+
+// uploadContentTypes maps a file extension to the content type UploadFile
+// declares when the caller passes none. It is a convenience, not a list of
+// what the server accepts: the server takes the content type as given, and
+// whether a model accepts the file is decided when the task input is
+// validated.
 //
-// ".key" is left out on purpose although Keynote is accepted. It is also the
-// usual extension of a PEM private key, and inferring a type from it would
-// stream that key's bytes into object storage before the server's commit check
-// got the chance to refuse them. Pass the content type explicitly to upload a
-// Keynote file.
+// ".key" is left out on purpose. It is also the usual extension of a PEM
+// private key, and inferring a type from it would stream that key into object
+// storage. Pass the content type explicitly to upload such a file.
 var uploadContentTypes = map[string]string{
 	".gif":  "image/gif",
 	".jpeg": "image/jpeg",
@@ -1424,6 +1290,7 @@ var uploadContentTypes = map[string]string{
 	".webp": "image/webp",
 	".mp4":  "video/mp4",
 	".webm": "video/webm",
+	".mov":  "video/quicktime",
 	".mp3":  "audio/mpeg",
 	".wav":  "audio/wav",
 
@@ -1439,27 +1306,16 @@ var uploadContentTypes = map[string]string{
 	".txt":     "text/plain",
 	".md":      "text/markdown",
 
-	// LoRA weights for loras[].path. The contract names no narrower type for a .safetensors
-	// file, so it travels as application/octet-stream, and commit checks that it is complete.
 	".safetensors": "application/octet-stream",
 }
 
-// CreateUploadURL asks for a presigned slot for exactly one file of exactly
-// the declared size. Images are capped at 10 MiB, audio and video at 90 MiB
-// and 600 seconds, reference documents (PDF, Office, iWork, plain text and
-// Markdown) at 90 MiB, and LoRA weights (application/octet-stream, a
-// .safetensors file) at 2 GiB; the ticket's MaxBytes is the authoritative
-// ceiling.
-//
-// The ticket lives about twenty minutes (two hours for LoRA weights) and that
-// window covers both the PUT and the commit, so ask for it right before
-// uploading rather than in advance.
+// CreateUploadURL asks for a presigned slot for exactly one file. Declare the
+// exact size: commit checks that the uploaded object has exactly that size.
+// The ticket's MaxBytes is the authoritative ceiling; a declared size above the
+// limit is a 413.
 func (c *Client) CreateUploadURL(ctx context.Context, contentType string, size int64) (*UploadTicket, error) {
-	if !isAcceptedUploadType(contentType) {
-		return nil, fmt.Errorf(
-			"sparkray: contentType %q is not accepted; use one of %s",
-			contentType, strings.Join(acceptedUploadTypes, ", "),
-		)
+	if strings.TrimSpace(contentType) == "" {
+		return nil, errors.New("sparkray: contentType is required")
 	}
 	if size <= 0 {
 		return nil, errors.New("sparkray: size must be the exact number of bytes you are about to upload")
@@ -1467,10 +1323,9 @@ func (c *Client) CreateUploadURL(ctx context.Context, contentType string, size i
 	out := &UploadTicket{}
 	if err := c.do(ctx, request{
 		method: http.MethodPost,
-		path:   "/common/upload-url",
+		path:   "/api/v1/common/upload-url",
 		body:   map[string]any{"contentType": contentType, "bytes": size},
-		// No automatic retry: each call allocates a fresh fileId and a fresh ticket, so retrying
-		// only leaves behind tickets nobody commits.
+		// No automatic retry: each call allocates a fresh fileId and a fresh ticket.
 		replayable: false,
 		out:        out,
 	}); err != nil {
@@ -1479,21 +1334,18 @@ func (c *Client) CreateUploadURL(ctx context.Context, contentType string, size i
 	return out, nil
 }
 
-// CommitUpload verifies the bytes against the ticket — size, media type,
-// signature — copies them to an immutable private object and returns the
-// sparkray:// URI to put in task input. Repeating a successful commit is
-// idempotent.
-//
-// Code 40003 here means the stored file does not match what the ticket was
-// issued for. Do not retry it: ask for a new ticket with the real content type
-// and size and upload again.
+// CommitUpload verifies the uploaded bytes against the ticket and returns the
+// sparkray://f/ URI to put in task input. A 409 means the uploaded bytes do
+// not match the ticket (size or content type): ask for a new ticket and upload
+// again.
 func (c *Client) CommitUpload(ctx context.Context, fileID string) (*UploadedFile, error) {
-	if strings.TrimSpace(fileID) == "" {
-		return nil, errors.New("sparkray: fileID is required")
+	id, err := requireID(fileID, "fileID")
+	if err != nil {
+		return nil, err
 	}
 	out := &UploadedFile{}
-	path := "/files/" + url.PathEscape(fileID) + "/commit"
-	if err := c.do(ctx, request{method: http.MethodPost, path: path, replayable: true, out: out}); err != nil {
+	path := "/api/v1/files/" + url.PathEscape(id) + "/commit"
+	if err := c.do(ctx, request{method: http.MethodPost, path: path, out: out}); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -1502,14 +1354,12 @@ func (c *Client) CommitUpload(ctx context.Context, fileID string) (*UploadedFile
 // Upload runs all three steps: take a ticket, PUT the bytes straight into
 // object storage, then commit. Only the URI on the returned file belongs in
 // task input — not the upload URL, not a storage key, not the bare file ID.
+// Uploads are temporary (at most 24 hours); save a file to the asset library
+// (SaveAsset, UploadAssetFile) to keep it.
 //
-// Put the URI into the model input field whose x-ui.widget is "upload" (or
-// inside the list for "multi-upload"); LoRA weights go into loras[].path. The
-// URI lasts one day. To keep a file longer, save it to the asset library with
-// SaveAsset (source AssetSourceUpload) or upload it with UploadAssetFile.
-//
-// Uploading is free; you pay for the task that consumes the file. A public
-// HTTPS URL can be passed in the input field directly and skips all of this.
+// When the PUT fails on the network, the whole ticket flow is restarted once
+// with a fresh ticket. Uploading is free; you pay for the task that consumes
+// the file.
 func (c *Client) Upload(ctx context.Context, data []byte, contentType string) (*UploadedFile, error) {
 	if len(data) == 0 {
 		return nil, errors.New("sparkray: refusing to upload an empty file")
@@ -1518,32 +1368,31 @@ func (c *Client) Upload(ctx context.Context, data []byte, contentType string) (*
 }
 
 // upload takes a ticket for size bytes of contentType, streams them from body
-// and commits the result.
+// and commits the result, restarting once after a network failure of the PUT.
 func (c *Client) upload(ctx context.Context, body io.ReaderAt, size int64, contentType string) (*UploadedFile, error) {
-	ticket, err := c.CreateUploadURL(ctx, contentType, size)
-	if err != nil {
-		return nil, err
+	for attempt := 0; ; attempt++ {
+		ticket, err := c.CreateUploadURL(ctx, contentType, size)
+		if err != nil {
+			return nil, err
+		}
+		if ticket.MaxBytes > 0 && size > ticket.MaxBytes {
+			return nil, fmt.Errorf("sparkray: file is %d bytes, above this ticket's ceiling of %d", size, ticket.MaxBytes)
+		}
+		err = c.putUpload(ctx, ticket, body, size)
+		var redacted *redactedError
+		if err != nil && attempt == 0 && ctx.Err() == nil && errors.As(err, &redacted) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		return c.CommitUpload(ctx, ticket.FileID)
 	}
-	if size > ticket.MaxBytes {
-		return nil, fmt.Errorf(
-			"sparkray: file is %d bytes, above this ticket's ceiling of %d",
-			size, ticket.MaxBytes,
-		)
-	}
-	if err := c.putUpload(ctx, ticket, body, size); err != nil {
-		return nil, err
-	}
-	return c.CommitUpload(ctx, ticket.FileID)
 }
 
 // UploadFile uploads a local file. An empty contentType is inferred from the
-// extension, which only works for the accepted media types; ".safetensors"
-// LoRA weights are sent as application/octet-stream.
-//
-// The file is streamed from disk rather than read into memory first, because
-// LoRA weights may be 2 GiB. A file that large can outlast DefaultUploadTimeout
-// on an ordinary uplink, so raise Options.UploadTimeout for big ones; the
-// ticket itself stays valid for two hours.
+// extension (see the list in this package); pass one explicitly for anything
+// else. The file is streamed from disk rather than read into memory first.
 func (c *Client) UploadFile(ctx context.Context, path, contentType string) (*UploadedFile, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -1563,21 +1412,39 @@ func (c *Client) UploadFile(ctx context.Context, path, contentType string) (*Upl
 	if contentType == "" {
 		inferred, ok := uploadContentTypes[strings.ToLower(filepath.Ext(path))]
 		if !ok {
-			return nil, fmt.Errorf(
-				"sparkray: cannot infer a content type from %q; pass one of %s",
-				filepath.Ext(path), strings.Join(acceptedUploadTypes, ", "),
-			)
+			return nil, fmt.Errorf("sparkray: cannot infer a content type from %q; pass one explicitly", filepath.Ext(path))
 		}
 		contentType = inferred
 	}
 	return c.upload(ctx, file, info.Size(), contentType)
 }
 
+// ImportFile asks the server to download a weights file from a direct public
+// HTTP(S) URL (a bare repository ID is not accepted) and store it as an upload
+// of this account. The answer has the same shape as a commit; use its URI in
+// task input.
+//
+// token is optional and accepted only when the URL host is huggingface.co: it
+// is sent as a Bearer header for that one download and never stored. A token
+// with any other host is refused. Imports have their own rate limit, and they
+// are not retried automatically.
+func (c *Client) ImportFile(ctx context.Context, fileURL, token string) (*UploadedFile, error) {
+	if strings.TrimSpace(fileURL) == "" {
+		return nil, errors.New("sparkray: fileURL is required")
+	}
+	body := map[string]string{"url": fileURL}
+	if token != "" {
+		body["token"] = token
+	}
+	out := &UploadedFile{}
+	if err := c.do(ctx, request{method: http.MethodPost, path: "/api/v1/files/import", body: body, out: out}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // putUpload sends size bytes read from body to object storage.
 func (c *Client) putUpload(ctx context.Context, ticket *UploadTicket, body io.ReaderAt, size int64) error {
-	// Moving bytes uses its own upload timeout: 30 seconds is reasonable for a JSON call, but a
-	// 90 MiB video in 30 seconds demands 25 Mbit/s upstream, so on a real network we would cut
-	// ourselves off halfway through - and the error would look like the other side's fault.
 	ctx, cancel := context.WithTimeout(ctx, c.uploadTimeout)
 	defer cancel()
 
@@ -1587,7 +1454,7 @@ func (c *Client) putUpload(ctx context.Context, ticket *UploadTicket, body io.Re
 	}
 	req, err := http.NewRequestWithContext(ctx, method, ticket.UploadURL, io.NewSectionReader(body, 0, size))
 	if err != nil {
-		return fmt.Errorf("sparkray: building the upload request: %w", err)
+		return fmt.Errorf("sparkray: building the upload request: %s", stripLiteral(err.Error(), ticket.UploadURL))
 	}
 	// net/http only works out the length of a few in-memory body types by itself. Without this
 	// line a file body would go out chunked, which presigned PUTs refuse, so the length is stated.
@@ -1601,15 +1468,9 @@ func (c *Client) putUpload(ctx context.Context, ticket *UploadTicket, body io.Re
 	for name, value := range ticket.Headers {
 		switch http.CanonicalHeaderKey(name) {
 		case "Content-Length":
-			// net/http computes this from the body and ignores whatever Header says. So this is
-			// not forwarding but reconciliation: a mismatch means the ticket was issued for a
-			// different file, and uploading anyway would only hit 40003 at commit.
 			declared, parseErr := strconv.ParseInt(value, 10, 64)
 			if parseErr == nil && declared != size {
-				return fmt.Errorf(
-					"sparkray: this ticket was issued for %d bytes but the file is %d",
-					declared, size,
-				)
+				return fmt.Errorf("sparkray: this ticket was issued for %d bytes but the file is %d", declared, size)
 			}
 		case "Host":
 			req.Host = value
@@ -1618,9 +1479,8 @@ func (c *Client) putUpload(ctx context.Context, ticket *UploadTicket, body io.Re
 		}
 	}
 
-	// This hop carries no Authorization: the presigned URL is itself the credential, an extra auth
-	// header makes some object stores refuse the request outright, and it would hand our API key to
-	// a third party.
+	// This hop carries no Authorization: the presigned URL is itself the credential, and sending
+	// the API key would hand it to a third party.
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		// Redaction is mandatory here; wrapping err directly with %w is exactly the shape of the
@@ -1653,30 +1513,18 @@ type redactedError struct {
 
 func (e *redactedError) Error() string { return e.text }
 
-// Unwrap exposes the cause from **below** the *url.Error rather than the
-// *url.Error itself. errors.Is(err, context.DeadlineExceeded) keeps working —
-// which is what a caller needs after a ten minute upload budget runs out — and
-// the signed URL is gone from the chain instead of sitting one errors.As away
-// from someone's log line.
+// Unwrap exposes the cause from below the *url.Error rather than the
+// *url.Error itself, so errors.Is(err, context.DeadlineExceeded) keeps working
+// and the signed URL is gone from the chain.
 func (e *redactedError) Unwrap() error { return e.cause }
 
 // withoutSignedURL strips a presigned URL out of a transport error.
 //
 // http.Client.Do reports a transport failure as *url.Error, and its Error()
-// prints the URL it failed against. On this path that URL is the upload ticket:
-// a roughly twenty minute **write authorization** for our object storage, whose
-// X-Amz-Credential and X-Amz-Signature travel in the query string. net/url
-// masks only the password inside userinfo and never touches the query, so the
-// default rendering hands the whole grant to whoever is holding the error —
-// and this particular error is one an application logs.
-//
-// Anyone who can read that log line for the next twenty minutes can write into
-// the slot. sparkray-php refuses to put the URL in a transport error for the same
-// reason; this brings Go in line with it.
-//
-// The rendering loses the URL. The failure itself does not: op plus cause is
-// what tells a timeout apart from a refused connection or a TLS fault, and
-// those three need different reactions.
+// prints the URL it failed against. On this path that URL is the upload
+// ticket: a short-lived write authorization whose signature travels in the
+// query string. net/url never masks the query, so the default rendering hands
+// the whole grant to whoever reads the log line.
 func withoutSignedURL(err error, signed string) error {
 	if err == nil {
 		return nil
@@ -1685,8 +1533,6 @@ func withoutSignedURL(err error, signed string) error {
 	text, cause := err.Error(), err
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		// Strip structurally: *url.Error is the only type on this path that prints the URL into
-		// its text.
 		cause = urlErr.Err
 		operation := strings.TrimSpace(urlErr.Op)
 		if operation == "" {
@@ -1697,19 +1543,12 @@ func withoutSignedURL(err error, signed string) error {
 			text += ": " + cause.Error()
 		}
 	}
-
-	// Then a literal sweep as a backstop. The layer above only guarantees that we do not print the
-	// URL; it cannot guarantee the cause has not copied it into its own text - and since the ticket
-	// URL is right here, removing it requires guessing no formats at all.
+	// A literal sweep as a backstop, in case the cause copied the URL into its own text.
 	return &redactedError{text: stripLiteral(text, signed), cause: cause}
 }
 
 // stripLiteral removes a secret, and separately its query string, from a
 // message.
-//
-// It strips twice because the full string genuinely does fail to match sometimes: escaping,
-// truncation, or some layer lifting the query string out on its own. The signature lives in the
-// query, so that gets a pass of its own.
 func stripLiteral(text, secret string) string {
 	if secret == "" {
 		return text
@@ -1721,23 +1560,22 @@ func stripLiteral(text, secret string) string {
 	return text
 }
 
-// CreateDownloadURL issues a fresh signed link to one output of a finished
-// task. A finished task already carries usable links, so this is only needed
-// once those have expired — polling the task again does the same job.
-//
-// Leave key empty to select the first output. Do not attach your API key when
-// fetching the link: it is a bearer grant on its own.
+// CreateDownloadURL issues a fresh short-lived link to one output of a
+// finished task. Leave key empty to select the first output. A 410 with Reason
+// ReasonAssetUnavailable means the output is gone. Never persist the URL or
+// write it to a log, and do not attach your API key when fetching it.
 func (c *Client) CreateDownloadURL(ctx context.Context, taskID, key string) (*DownloadTicket, error) {
-	if strings.TrimSpace(taskID) == "" {
-		return nil, errors.New("sparkray: taskID is required")
+	id, err := requireID(taskID, "taskID")
+	if err != nil {
+		return nil, err
 	}
-	body := map[string]string{"taskId": taskID}
+	body := map[string]string{"taskId": id}
 	if key != "" {
 		body["key"] = key
 	}
 	out := &DownloadTicket{}
 	if err := c.do(ctx, request{
-		method: http.MethodPost, path: "/common/download-url", body: body, replayable: true, out: out,
+		method: http.MethodPost, path: "/api/v1/common/download-url", body: body, replayable: true, out: out,
 	}); err != nil {
 		return nil, err
 	}
@@ -1746,294 +1584,152 @@ func (c *Client) CreateDownloadURL(ctx context.Context, taskID, key string) (*Do
 
 // ── Account ─────────────────────────────────────────────────────────────
 
-// Balance is what this account can spend right now. Every amount is a decimal
-// USD string, never a float: cents do not survive binary floating point.
+// Balance is what this account can spend right now, as decimal USD strings.
 type Balance struct {
-	// Funding breaks Available down by where the money came from. It is absent
-	// on accounts with nothing but a plain wallet.
-	Funding *FundingOverview `json:"funding,omitempty"`
-	// Available is what a new task can draw on, Held what accepted tasks have
-	// already reserved, and Total the two together.
+	// Balance equals Available.
+	Balance   string `json:"balance"`
 	Available string `json:"available"`
-	Held      string `json:"held"`
-	Total     string `json:"total"`
+	// Held is reserved for tasks that have not settled yet.
+	Held     string `json:"held"`
+	Currency string `json:"currency"`
 }
 
-// FundingOverview separates the sources behind a balance, because they do not
-// behave alike: a grant can be restricted to certain models and credit is an
-// approved ceiling rather than money on hand.
-type FundingOverview struct {
-	// BalanceUsd is the net wallet balance. It can be negative after credit is
-	// consumed or after a payment is recovered.
-	BalanceUsd string `json:"balanceUsd"`
-	HeldUsd    string `json:"heldUsd"`
-	// PrepaidAvailableUsd is unrestricted; GrantAvailableUsd may not pay for
-	// every model, and which models it covers is decided when a task is
-	// admitted, not here. So a non-zero grant balance is not a promise that
-	// the next task will be affordable.
-	PrepaidAvailableUsd string `json:"prepaidAvailableUsd"`
-	GrantAvailableUsd   string `json:"grantAvailableUsd"`
-	// CashShortfallUsd is a payment recovery gap that neither grants nor credit
-	// can cover. Non-zero blocks new tasks.
-	CashShortfallUsd string          `json:"cashShortfallUsd"`
-	Credit           *CreditFacility `json:"credit,omitempty"`
-	Grants           []FundingGrant  `json:"grants,omitempty"`
-	// GrantsHasMore says Grants was truncated. This endpoint has no cursor, so
-	// treat the list as a sample rather than a ledger when it is true.
-	GrantsHasMore bool `json:"grantsHasMore"`
-}
-
-// CreditFacility is approved pay-later capacity. LimitUsd is a ceiling, not
-// funds: it is not in the wallet and it is not yours to spend twice.
-type CreditFacility struct {
-	Enabled      bool   `json:"enabled"`
-	LimitUsd     string `json:"limitUsd"`
-	AvailableUsd string `json:"availableUsd"`
-	// UsedUsd is outstanding settled principal; HeldUsd is credit reserved by
-	// tasks that have been accepted but not yet settled. Both occupy the limit.
-	UsedUsd   string     `json:"usedUsd"`
-	HeldUsd   string     `json:"heldUsd"`
-	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
-	Status    string     `json:"status"`
-	Version   int64      `json:"version"`
-}
-
-// FundingGrant is one promotional grant.
-type FundingGrant struct {
-	ID           string     `json:"id"`
-	Name         string     `json:"name"`
-	AmountUsd    string     `json:"amountUsd"`
-	AvailableUsd string     `json:"availableUsd"`
-	HeldUsd      string     `json:"heldUsd"`
-	SpentUsd     string     `json:"spentUsd"`
-	Status       string     `json:"status"`
-	StartsAt     time.Time  `json:"startsAt"`
-	ExpiresAt    *time.Time `json:"expiresAt,omitempty"`
-	// ModelSlugs restricts this grant. **Empty means every model**, not none.
-	ModelSlugs   []string  `json:"modelSlugs,omitempty"`
-	CustomerMemo string    `json:"customerMemo"`
-	CreatedAt    time.Time `json:"createdAt"`
-}
-
-// GetBalance reads the net available, held and total balance for this account,
-// with the funding sources behind them.
+// GetBalance reads the account balance in USD. Needs the read_balance
+// capability.
 func (c *Client) GetBalance(ctx context.Context) (*Balance, error) {
 	out := &Balance{}
 	if err := c.do(ctx, request{
-		method: http.MethodGet, path: "/chat/credit", replayable: true, out: out,
+		method: http.MethodGet, path: "/api/v1/chat/credit", replayable: true, out: out,
 	}); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// UsageDay is one day of activity. Day is a UTC calendar date, YYYY-MM-DD.
+// UsageBucket is the activity of one day, model, origin or key.
+type UsageBucket struct {
+	Calls     int64 `json:"calls"`
+	Succeeded int64 `json:"succeeded"`
+	// Failed counts failed and expired tasks.
+	Failed int64  `json:"failed"`
+	Spend  string `json:"spend"`
+}
+
+// UsageDay is one UTC day (YYYY-MM-DD).
 type UsageDay struct {
-	Day       string `json:"day"`
-	Calls     int64  `json:"calls"`
-	Succeeded int64  `json:"succeeded"`
-	Failed    int64  `json:"failed"`
-	Spend     string `json:"spend"`
+	Day string `json:"day"`
+	UsageBucket
 }
 
-// UsageModel is one model's share of the same window.
+// UsageModel is one model's share of the period.
 type UsageModel struct {
-	Model     string `json:"model"`
-	Calls     int64  `json:"calls"`
-	Succeeded int64  `json:"succeeded"`
-	Failed    int64  `json:"failed"`
-	Spend     string `json:"spend"`
+	Model      string     `json:"model"`
+	LastUsedAt *time.Time `json:"lastUsedAt,omitempty"`
+	UsageBucket
 }
 
-// UsageReport is settled spend and call counts over one window.
+// UsageOrigin is one origin's share of the period.
+type UsageOrigin struct {
+	Origin string `json:"origin"`
+	UsageBucket
+}
+
+// UsageKey is one API key's share of the period.
+type UsageKey struct {
+	APIKeyID string `json:"apiKeyId"`
+	UsageBucket
+}
+
+// UsageReport is spend and call counts over one period, attributed to task
+// creation time.
 type UsageReport struct {
-	// From and To echo the window actually used, as UTC calendar dates. Read
-	// them rather than assuming your own: leaving the options empty lets the
-	// server pick, and this is the only place it says what it picked.
+	// From and To echo the period actually used, both inclusive UTC dates.
 	From     string `json:"from"`
 	To       string `json:"to"`
-	Currency string `json:"currency"`
-	// TotalSpend counts settled charges only, never pending holds.
-	TotalCalls int64  `json:"totalCalls"`
-	TotalSpend string `json:"totalSpend"`
-	// Days and Models are sparse: a day or a model with no activity is absent
-	// rather than present with zeroes.
-	Days   []UsageDay   `json:"days"`
-	Models []UsageModel `json:"models"`
+	TimeZone string `json:"timeZone"`
+	// TotalSpend sums settled charges only; unsettled reservations appear as
+	// PendingCalls and HeldUSD.
+	TotalCalls   int64  `json:"totalCalls"`
+	TotalSpend   string `json:"totalSpend"`
+	PendingCalls int64  `json:"pendingCalls"`
+	HeldUSD      string `json:"heldUsd"`
+	// The lists are sparse: a day or model with no activity is absent.
+	Days    []UsageDay    `json:"days"`
+	Models  []UsageModel  `json:"models"`
+	Origins []UsageOrigin `json:"origins"`
+	Keys    []UsageKey    `json:"keys"`
 }
 
-// UsageOptions bounds a usage query to a half-open UTC interval [From, To) of
-// at most 92 days, both as YYYY-MM-DD. Left empty the server uses the last
-// seven days.
+// UsageOptions filters a usage query. From and To are UTC dates (YYYY-MM-DD),
+// both inclusive; left empty the server reports the last 30 days ending today.
 type UsageOptions struct {
-	From string
-	To   string
+	From   string
+	To     string
+	Model  string
+	State  string
+	Origin string
 }
 
-// GetUsage reports this API key's settled spend and call counts.
-//
-// The scope is this API key alone, and the numbers are attributed to when a
-// task was created. **Settlement can land late**, so a figure read today can
-// still change tomorrow — this is a reconciliation view, not a running total.
-//
-// It is also the wrong way to follow a task. This endpoint sits behind an
-// account-wide bucket of thirty requests a minute shared by every key on the
-// account, and that limiter fails closed: polling it here can lock every other
-// key out of its own reporting. Use GetTask or WaitForTerminal for progress.
+// GetUsage reports this API key's spend and call counts. Needs the read_usage
+// capability. Settlement can land late, so a figure read today can still
+// change; use GetTask or WaitForTerminal to follow a task.
 func (c *Client) GetUsage(ctx context.Context, opts UsageOptions) (*UsageReport, error) {
 	query := url.Values{}
-	if opts.From != "" {
-		query.Set("from", opts.From)
-	}
-	if opts.To != "" {
-		query.Set("to", opts.To)
-	}
-	path := "/usage"
-	if len(query) > 0 {
-		path += "?" + query.Encode()
+	for name, value := range map[string]string{
+		"from": opts.From, "to": opts.To, "model": opts.Model, "state": opts.State, "origin": opts.Origin,
+	} {
+		if value != "" {
+			query.Set(name, value)
+		}
 	}
 	out := &UsageReport{}
-	if err := c.do(ctx, request{method: http.MethodGet, path: path, replayable: true, out: out}); err != nil {
+	if err := c.do(ctx, request{method: http.MethodGet, path: withQuery("/api/v1/usage", query), replayable: true, out: out}); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// webhookEvent is the smallest shape that locates the task ID in either
-// payload version.
-type webhookEvent struct {
-	TaskID string `json:"task_id"`
-	Data   struct {
-		TaskID string `json:"taskId"`
-	} `json:"data"`
-}
+// ── Transport ───────────────────────────────────────────────────────────
 
-// VerifyWebhook authenticates one callBackUrl delivery and returns the task ID
-// the signature was computed over. Use that returned ID, not one you read out
-// of the body yourself.
-//
-// This verifies the scheme used by the per-task callBackUrl. Naming it precisely
-// matters because a second, account-level delivery scheme is planned; when that
-// ships it gets its own verifier rather than extra arguments here, so code
-// written against this function keeps working unchanged.
-//
-// The signature is
-//
-//	base64( HMAC-SHA256( secret, "<taskID>.<timestamp>.<sha256_hex(rawBody)>" ) )
-//
-// where the task ID comes from top-level task_id in payload version 1 and from
-// data.taskId in version 2. Read X-Webhook-Payload-Version to choose; never
-// infer the version from the shape of the JSON, because an old delivery can be
-// retried long after the platform moved on.
-//
-// rawBody must be the exact bytes that arrived. Decoding and re-encoding the
-// JSON first changes key order, spacing and escaping, and the digest then
-// fails every single time for a reason that looks like a wrong secret.
-//
-// The digest is part of the message on purpose. Signing only the task ID and
-// the timestamp would let anyone who intercepted one real delivery pair those
-// two values with a body of their own — and it would verify.
-//
-// tolerance bounds the accepted clock skew; pass 0 for WebhookTolerance.
-func VerifyWebhook(secret string, header http.Header, rawBody []byte, tolerance time.Duration) (string, error) {
-	if secret == "" {
-		return "", fmt.Errorf("%w: no signing secret configured", ErrWebhookRejected)
-	}
-	version := header.Get("X-Webhook-Payload-Version")
-	timestamp := header.Get("X-Webhook-Timestamp")
-	signature := header.Get("X-Webhook-Signature")
-	if version != "1" && version != "2" {
-		return "", fmt.Errorf("%w: unsupported payload version %q", ErrWebhookRejected, version)
-	}
-	if timestamp == "" || signature == "" {
-		return "", fmt.Errorf("%w: missing timestamp or signature header", ErrWebhookRejected)
-	}
+// dialect selects how a response body is read.
+type dialect int
 
-	seconds, err := strconv.ParseInt(timestamp, 10, 64)
-	if err != nil {
-		return "", fmt.Errorf("%w: timestamp %q is not unix seconds", ErrWebhookRejected, timestamp)
-	}
+const (
+	// jobSurface is /api/v1/*: the {code,msg,data,request_id} envelope.
+	jobSurface dialect = iota
+	// unifiedSurface is /v1/*: bare JSON objects, {"error":{…}} on failure.
+	unifiedSurface
+)
 
-	// The taskId has to come out of an unverified payload here, but only to recompute the
-	// signature: a forged id produces a signature that does not match, so it is substituted rather
-	// than trusted.
-	var parsed webhookEvent
-	if err := json.Unmarshal(rawBody, &parsed); err != nil {
-		return "", fmt.Errorf("%w: body is not JSON", ErrWebhookRejected)
-	}
-	taskID := parsed.Data.TaskID
-	if version == "1" {
-		taskID = parsed.TaskID
-	}
-	if taskID == "" {
-		return "", fmt.Errorf("%w: body carries no task ID for version %s", ErrWebhookRejected, version)
-	}
-
-	digest := sha256.Sum256(rawBody)
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(taskID + "." + timestamp + "." + hex.EncodeToString(digest[:])))
-	expected := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-
-	// Constant-time comparison: an ordinary == returns at the first differing byte, and that much
-	// timing difference is enough to recover the signature one byte at a time.
-	if !hmac.Equal([]byte(expected), []byte(signature)) {
-		return "", ErrWebhookSignature
-	}
-
-	// Freshness comes after the signature, deliberately, matching the TypeScript, Python, PHP and
-	// Java clients.
-	//
-	// The other order would let no forgery through - both checks must pass - but it points the
-	// alert the wrong way. A forger writes their own timestamp, and an old one gets reported as
-	// stale; faced with a screen full of staleness, the reasonable operational response is to widen
-	// the tolerance, which is exactly the knob that moves those deliveries from rejected to
-	// accepted. An attack thus disguises itself as a clock problem and then gets waved through by
-	// us.
-	//
-	// With the signature checked first, only deliveries we genuinely signed are even eligible to be
-	// judged fresh, "stale" goes back to meaning nothing but clock skew, and widening the tolerance
-	// becomes a safe action again.
-	if tolerance <= 0 {
-		tolerance = WebhookTolerance
-	}
-	if skew := time.Since(time.Unix(seconds, 0)); skew > tolerance || skew < -tolerance {
-		return "", fmt.Errorf("%w: %s off", ErrWebhookStale, skew.Round(time.Second))
-	}
-	return taskID, nil
-}
-
-// request describes one call to the API surface.
+// request describes one call to the API.
 type request struct {
 	method  string
 	path    string
 	body    any
 	headers map[string]string
+	dialect dialect
 	// replayable says whether sending these exact bytes again is safe. It
 	// gates every automatic retry: a transport error does not prove the server
 	// never saw the request, so anything that would create or charge twice is
 	// only resent when an idempotency key makes the duplicate harmless.
 	replayable bool
 	out        any
-	// timeout overrides the client's per-attempt deadline for this one call.
-	// Zero keeps the default. It exists for requests the service is expected
-	// to hold open on purpose, where the ordinary budget would have this
-	// client hang up on a response that was going to arrive.
-	timeout time.Duration
-	// status, when set, receives the HTTP status of the successful response.
-	// Two endpoints answer with two different bodies under two different
-	// statuses, and the status is the discriminator the contract defines —
-	// sniffing the JSON shape instead would guess.
-	status *int
+	// op marks calls whose errors are classified differently (a 503 on a
+	// quote means pricing is unavailable).
+	op operation
 }
 
-// do performs a request, decodes the envelope and retries what is worth
-// retrying.
+// do performs a request, decodes the response of either dialect and retries
+// what is worth retrying.
 func (c *Client) do(ctx context.Context, spec request) error {
 	for attempt := 0; ; attempt++ {
 		status, header, body, err := c.attempt(ctx, spec)
 		if err != nil {
-			if ctx.Err() != nil || !spec.replayable || attempt >= c.maxRetries {
-				return fmt.Errorf("sparkray: %s %s: %w", spec.method, spec.path, err)
+			if ctx.Err() != nil {
+				return fmt.Errorf("sparkray: %s %s: %w", spec.method, spec.path, ctx.Err())
+			}
+			if !spec.replayable || attempt >= c.maxRetries {
+				return &transportError{method: spec.method, path: spec.path, err: err}
 			}
 			if waitErr := c.sleep(ctx, c.backoff(attempt, 0)); waitErr != nil {
 				return waitErr
@@ -2041,88 +1737,112 @@ func (c *Client) do(ctx context.Context, spec request) error {
 			continue
 		}
 
-		retryAfter := parseRetryAfter(header.Get("Retry-After"), c.now())
-		var env envelope
-		// code is always non-zero, which makes it double as the test for "is this our envelope".
-		parsed := json.Unmarshal(body, &env) == nil && env.Code != 0
-
-		if !parsed {
-			// Not an envelope - usually an HTML error page from an edge network. Only the HTTP
-			// status is available to go on, because there is no business code at all.
-			if spec.replayable && attempt < c.maxRetries && retryableHTTP[status] && c.canWaitFor(ctx, retryAfter) {
-				if waitErr := c.sleep(ctx, c.backoff(attempt, retryAfter)); waitErr != nil {
-					return waitErr
-				}
-				continue
-			}
-			return &APIError{
-				Status:     status,
-				Message:    fmt.Sprintf("response was not the SparkRay envelope: %s", snippet(body)),
-				RetryAfter: retryAfter,
-			}
-		}
-
-		if status/100 != 2 || env.Code != CodeSuccess {
+		apiErr, data := c.decode(spec, status, header, body)
+		if apiErr != nil {
 			// A server that asks for a longer wait than this call can give gets its answer handed
 			// back at once rather than slept through: see canWaitFor.
-			if spec.replayable && attempt < c.maxRetries && retryableCode[env.Code] && c.canWaitFor(ctx, retryAfter) {
-				if waitErr := c.sleep(ctx, c.backoff(attempt, retryAfter)); waitErr != nil {
+			if spec.replayable && attempt < c.maxRetries && apiErr.Retryable() && c.canWaitFor(ctx, apiErr.RetryAfter) {
+				if waitErr := c.sleep(ctx, c.backoff(attempt, apiErr.RetryAfter)); waitErr != nil {
 					return waitErr
 				}
 				continue
 			}
-			return &APIError{
-				Status:     status,
-				Code:       env.Code,
-				Message:    env.Msg,
-				RequestID:  env.RequestID,
-				RetryAfter: retryAfter,
-				Reason:     failureReason(env.Data),
-			}
+			return apiErr
 		}
 
-		if spec.status != nil {
-			*spec.status = status
-		}
 		if spec.out == nil {
 			return nil
 		}
-		if len(env.Data) == 0 {
+		if len(data) == 0 || string(data) == "null" {
 			return &APIError{
-				Status:    status,
-				Code:      env.Code,
-				Message:   "successful envelope carried no data",
-				RequestID: env.RequestID,
+				Status: status, Message: "successful response carried no data",
+				RequestID: requestIDFrom(header, ""), op: spec.op,
 			}
 		}
-		if err := json.Unmarshal(env.Data, spec.out); err != nil {
+		if err := json.Unmarshal(data, spec.out); err != nil {
 			return fmt.Errorf("sparkray: decoding the %s response: %w", spec.path, err)
 		}
 		return nil
 	}
 }
 
-// attempt performs exactly one HTTP round trip under its own deadline.
-func (c *Client) attempt(ctx context.Context, spec request) (int, http.Header, []byte, error) {
-	budget := c.requestTimeout
-	if spec.timeout > 0 {
-		budget = spec.timeout
+// decode turns one response into either an *APIError or the payload to read.
+func (c *Client) decode(spec request, status int, header http.Header, body []byte) (*APIError, json.RawMessage) {
+	retryAfter := parseRetryAfter(header.Get("Retry-After"), c.now())
+	failure := func(code int, message, reason, requestID string) *APIError {
+		return &APIError{
+			Status: status, Code: code, Message: message, Reason: reason,
+			RequestID: requestIDFrom(header, requestID), RetryAfter: retryAfter, op: spec.op,
+		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
+	unified := func() *APIError {
+		var parsed unifiedError
+		if json.Unmarshal(body, &parsed) != nil || parsed.Error == nil {
+			return nil
+		}
+		apiErr := failure(0, parsed.Error.Message, "", "")
+		apiErr.Type, apiErr.ErrorCode = parsed.Error.Type, parsed.Error.Code
+		return apiErr
+	}
 
+	if spec.dialect == unifiedSurface {
+		if status/100 == 2 {
+			return nil, body
+		}
+		if apiErr := unified(); apiErr != nil {
+			return apiErr, nil
+		}
+		// A few /v1 failures (an invalid task-list filter) answer in the envelope; read it rather
+		// than lose the code and reason.
+		var env envelope
+		if json.Unmarshal(body, &env) == nil && env.Code != 0 {
+			return failure(env.Code, env.Msg, failureReason(env.Data), env.RequestID), nil
+		}
+		return failure(0, fmt.Sprintf("unexpected response: %s", snippet(body)), "", ""), nil
+	}
+
+	var env envelope
+	// code is always non-zero, which makes it double as the test for "is this our envelope".
+	if json.Unmarshal(body, &env) != nil || env.Code == 0 {
+		if status/100 != 2 {
+			if apiErr := unified(); apiErr != nil {
+				return apiErr, nil
+			}
+		}
+		// Not an envelope - usually an HTML error page from an edge network.
+		return failure(0, fmt.Sprintf("response was not the SparkRay envelope: %s", snippet(body)), "", ""), nil
+	}
+	if status/100 != 2 || env.Code != CodeSuccess {
+		return failure(env.Code, env.Msg, failureReason(env.Data), env.RequestID), nil
+	}
+	return nil, env.Data
+}
+
+// requestIDFrom prefers the request ID in the body, then the response headers.
+func requestIDFrom(header http.Header, fromBody string) string {
+	if fromBody != "" {
+		return fromBody
+	}
+	if id := header.Get("X-SparkRay-Request-Id"); id != "" {
+		return id
+	}
+	return header.Get("X-Request-Id")
+}
+
+// newRequest builds an authenticated API request.
+func (c *Client) newRequest(ctx context.Context, spec request) (*http.Request, error) {
 	var payload io.Reader
 	if spec.body != nil {
 		raw, err := json.Marshal(spec.body)
 		if err != nil {
-			return 0, nil, nil, fmt.Errorf("encoding the request body: %w", err)
+			return nil, fmt.Errorf("encoding the request body: %w", err)
 		}
 		payload = bytes.NewReader(raw)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, spec.method, c.baseURL+spec.path, payload)
 	if err != nil {
-		return 0, nil, nil, err
+		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
@@ -2135,61 +1855,59 @@ func (c *Client) attempt(ctx context.Context, spec request) (int, http.Header, [
 	for name, value := range spec.headers {
 		req.Header.Set(name, value)
 	}
+	return req, nil
+}
 
+// attempt performs exactly one HTTP round trip under its own deadline.
+func (c *Client) attempt(ctx context.Context, spec request) (int, http.Header, []byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.requestTimeout)
+	defer cancel()
+
+	req, err := c.newRequest(ctx, spec)
+	if err != nil {
+		return 0, nil, nil, err
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return 0, nil, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// Read ceiling: a broken intermediary can emit bytes indefinitely, and without a ceiling that
-	// consumes the whole process.
+	// Read ceiling: a broken intermediary can emit bytes indefinitely.
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return resp.StatusCode, resp.Header, nil, err
+		return 0, nil, nil, err
 	}
 	if len(body) > maxResponseBytes {
-		return resp.StatusCode, resp.Header, nil, fmt.Errorf("response exceeded %d bytes", maxResponseBytes)
+		return 0, nil, nil, fmt.Errorf("response exceeded %d bytes", maxResponseBytes)
 	}
 	return resp.StatusCode, resp.Header, body, nil
 }
 
-// backoff waits as long as the server asked, and otherwise doubles with jitter
-// so that a batch of failures does not come back as one thundering herd.
+// backoff waits as long as the server asked, and otherwise doubles from 0.5 s
+// with jitter, capped at 8 s, so that a batch of failures does not come back
+// as one thundering herd.
 func (c *Client) backoff(attempt int, retryAfter time.Duration) time.Duration {
 	if retryAfter > 0 {
-		if retryAfter > maxRetryDelay {
-			return maxRetryDelay
-		}
 		return retryAfter
 	}
-	delay := time.Duration(1<<uint(attempt)) * baseRetryDelay
+	delay := time.Duration(1<<uint(min(attempt, 16))) * baseRetryDelay
 	if delay <= 0 || delay > maxRetryDelay {
 		delay = maxRetryDelay
 	}
-	return c.jitter(delay)
+	return min(c.jitter(delay), maxRetryDelay)
 }
 
 // canWaitFor reports whether a retry that honours the server's Retry-After fits
-// this call.
-//
-// It does not when the server asks for more than maxRetryDelay, the longest
-// this client ever waits between attempts, or for more than the context has
-// left. Retrying early in the first case only asks a question the server has
-// already answered, and in the second the wait would end in the context's own
-// deadline error, which buries the server's code, Reason, RetryAfter and
-// request ID under a timeout that never happened. The asset library's daily
-// limit (429 with Retry-After until 00:00 UTC) is the case that made this
-// visible. Shorter waits are retried as before.
+// this call: not when the server asks for more than a minute, or for more than
+// the context has left. Then the server's own answer is returned at once.
 func (c *Client) canWaitFor(ctx context.Context, retryAfter time.Duration) bool {
 	if retryAfter <= 0 {
 		return true
 	}
-	if retryAfter > maxRetryDelay {
+	if retryAfter > maxRetryAfter {
 		return false
 	}
-	// The context's deadline is on the real clock, so it is compared with the real clock rather
-	// than with Options.Now.
 	if deadline, ok := ctx.Deadline(); ok && retryAfter > time.Until(deadline) {
 		return false
 	}
@@ -2198,8 +1916,7 @@ func (c *Client) canWaitFor(ctx context.Context, retryAfter time.Duration) bool 
 
 // failureReason reads data.reason from a failure envelope. Any non-empty
 // string is kept verbatim, so a reason the server adds later still reaches the
-// caller; anything else - absent, null, empty or not a string - reads as no
-// reason at all.
+// caller.
 func failureReason(data json.RawMessage) string {
 	if len(data) == 0 {
 		return ""
@@ -2270,7 +1987,6 @@ func snippet(body []byte) string {
 		return "(empty body)"
 	}
 	if len(runes) > limit {
-		// Cut by code point; cutting by byte would split a multi-byte character down the middle.
 		return string(runes[:limit]) + "…"
 	}
 	return string(runes)
@@ -2280,33 +1996,4 @@ func snippet(body []byte) string {
 func isLoopback(host string) bool {
 	host = strings.ToLower(strings.Trim(host, "[]"))
 	return host == "localhost" || host == "::1" || strings.HasPrefix(host, "127.")
-}
-
-// acceptedUploadTypes is the closed set the upload ticket endpoint takes.
-// TestContractHasNotDrifted pins it to the published contract.
-var acceptedUploadTypes = []string{
-	"image/jpeg", "image/png", "image/webp", "image/gif",
-	"video/mp4", "video/webm", "audio/mpeg", "audio/wav",
-	"application/pdf",
-	"application/msword",
-	"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-	"application/vnd.ms-excel",
-	"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-	"application/vnd.ms-powerpoint",
-	"application/vnd.openxmlformats-officedocument.presentationml.presentation",
-	"application/vnd.apple.keynote",
-	"application/vnd.apple.pages",
-	"application/vnd.apple.numbers",
-	"text/plain",
-	"text/markdown",
-	"application/octet-stream",
-}
-
-func isAcceptedUploadType(contentType string) bool {
-	for _, accepted := range acceptedUploadTypes {
-		if accepted == contentType {
-			return true
-		}
-	}
-	return false
 }

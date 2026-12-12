@@ -50,41 +50,19 @@ type readmeSnippet struct {
 // count is fixed by this table: adding a block without registering it turns the check red rather
 // than silently leaving that block unchecked.
 var readmeSnippets = []readmeSnippet{
+	{name: "Check the connection", anchor: "client.ListModelIDs"},
+	{name: "Price the exact request", anchor: "sparkray.CheckQuote"},
 	{
-		name:   "Generate something",
-		anchor: "client.WaitForTerminal",
+		name:    "Run it",
+		anchor:  "client.Run",
+		prelude: "request := sparkray.CreateTaskInput{Model: \"m\", Input: map[string]any{\"prompt\": \"p\"}}\n",
 	},
-	{
-		name:   "Skipping the first poll",
-		anchor: "WaitSeconds: &seconds",
-		// request and key come from the previous block; this one demonstrates wait alone.
-		prelude: "request := sparkray.CreateTaskInput{Model: \"m\", Input: map[string]any{\"prompt\": \"p\"}}\n" +
-			"key, _ := sparkray.NewIdempotencyKey()\n",
-	},
-	{
-		name:   "Start from a local file",
-		anchor: "client.UploadFile",
-		sink:   "_, _ = uploaded, err",
-	},
-	{
-		name:   "Asset library",
-		anchor: "client.SaveAsset",
-		sink:   "_ = input",
-	},
-	{
-		name:    "Favorites, folders and characters",
-		anchor:  "client.GetCharacter",
-		prelude: "hero := &sparkray.LibraryAsset{}\n",
-		sink:    "_, _ = page, references",
-	},
-	{
-		name:   "Balance, usage and history",
-		anchor: "client.EachTask",
-	},
-	{
-		name:   "Errors",
-		anchor: "var apiErr *sparkray.APIError",
-	},
+	{name: "Read the result", anchor: "client.WaitForTerminal"},
+	{name: "Errors and retries", anchor: "var apiErr *sparkray.APIError"},
+	{name: "Webhooks", anchor: "sparkray.ParseWebhook"},
+	{name: "Streaming text", anchor: "client.Stream"},
+	{name: "Uploads", anchor: "client.UploadFile"},
+	{name: "Account and history", anchor: "client.Tasks"},
 }
 
 var readmeGoFence = regexp.MustCompile("(?ms)^```go[^\n]*\n(.*?)^```$")
@@ -104,7 +82,10 @@ const snippetHarness = `package main
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
+	"net/http"
+	"os"
 
 	sparkray "github.com/sparkray-ai/sparkray-go"
 )
@@ -114,7 +95,10 @@ import (
 var (
 	_ = context.Background
 	_ = errors.As
+	_ = io.ReadAll
 	_ = log.Println
+	_ = http.StatusOK
+	_ = os.Getenv
 	_ = sparkray.APIBaseURL
 )
 

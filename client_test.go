@@ -2,17 +2,13 @@ package sparkray
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,112 +17,900 @@ import (
 	"time"
 )
 
-// Each of these tests pins a property that can be disproved: delete the corresponding fix and it
-// must go red. They assert externally observable behaviour - error text, error identity, headers
-// that went out, poll counts - rather than implementation details, so rewriting the implementation
-// will not turn them red for no reason.
+// -- Construction -------------------------------------------------------------
 
-// -- 1. A presigned upload URL must never reach error text ------------------
+func TestNewRequiresAKeyAndHTTPS(t *testing.T) {
+	t.Setenv("SPARKRAY_API_KEY", "")
+	if _, err := New(Options{}); err == nil {
+		t.Error("a client without a key was built")
+	}
+	t.Setenv("SPARKRAY_API_KEY", testKey)
+	if _, err := New(Options{}); err != nil {
+		t.Errorf("the key from the environment was not used: %v", err)
+	}
+	for _, base := range []string{"http://api.example.com", "not a url", "/relative"} {
+		if _, err := New(Options{APIKey: testKey, BaseURL: base}); err == nil {
+			t.Errorf("BaseURL %q was accepted", base)
+		}
+	}
+	if _, err := New(Options{APIKey: testKey, BaseURL: "http://127.0.0.1:9"}); err != nil {
+		t.Errorf("loopback HTTP was refused: %v", err)
+	}
+}
 
-// These two values appear only in the ticket URL's query string. Finding either in any error text
-// is a leak.
+// 0.1 took the job-surface prefix as part of BaseURL; that form keeps working.
+func TestBaseURLWithTheOldJobPrefixStillReachesBothSurfaces(t *testing.T) {
+	api := newScriptedAPI(t, bare(200, taskJSON), okData(`{"balance":"1","available":"1","held":"0","currency":"USD"}`))
+	client, err := New(Options{APIKey: testKey, BaseURL: api.server.URL + "/api/v1/"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := client.GetTask(context.Background(), "sr_1"); err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if _, err := client.GetBalance(context.Background()); err != nil {
+		t.Fatalf("GetBalance: %v", err)
+	}
+	seen := api.requests()
+	if seen[0].path() != "/v1/tasks/sr_1" || seen[1].path() != "/api/v1/chat/credit" {
+		t.Errorf("paths = %s, %s", seen[0].path(), seen[1].path())
+	}
+}
+
+func TestEveryRequestCarriesTheKeyAndAVersionedUserAgent(t *testing.T) {
+	api := newScriptedAPI(t, bare(200, taskJSON))
+	if _, err := api.client(t).GetTask(context.Background(), "sr_1"); err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	seen := api.only(t)
+	if got := seen.header.Get("User-Agent"); got != "SparkRay-Go/"+Version || !strings.Contains(Version, ".") {
+		t.Errorf("User-Agent = %q", got)
+	}
+	if got := seen.header.Get("Authorization"); got != "Bearer "+testKey {
+		t.Errorf("Authorization = %q", got)
+	}
+}
+
+// -- Creating tasks -------------------------------------------------------------
+
+const acceptedJSON = `{"taskId":"sr_new","id":"sr_new","model":"m","state":"queued","estimatedCost":"0.050000000","createdAt":"2026-12-01T10:00:00Z"}`
+
+var uuidV4 = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+func TestCreateTaskUsesTheUnifiedEndpointWithAGeneratedKey(t *testing.T) {
+	api := newScriptedAPI(t, bare(202, acceptedJSON))
+	result, err := api.client(t).CreateTask(context.Background(), CreateTaskInput{
+		Model: "m", CallBackURL: "https://hooks.example/sparkray",
+	}, "")
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	seen := api.only(t)
+	if seen.method != http.MethodPost || seen.path() != "/v1/tasks" {
+		t.Errorf("request = %s %s", seen.method, seen.uri)
+	}
+	key := seen.header.Get("Idempotency-Key")
+	if !uuidV4.MatchString(key) {
+		t.Errorf("Idempotency-Key = %q, want a UUID v4", key)
+	}
+	if result.IdempotencyKey != key {
+		t.Errorf("result key %q differs from the key sent, %q", result.IdempotencyKey, key)
+	}
+	body := seen.json(t)
+	if fmt.Sprint(body) != "map[input:map[] model:m webhookUrl:https://hooks.example/sparkray]" {
+		t.Errorf("body = %v", body)
+	}
+	if result.TaskID != "sr_new" || result.EstimatedCost != "0.050000000" || !result.InFlight() {
+		t.Errorf("result = %+v", result)
+	}
+}
+
+func TestCreateTaskSendsTheCallersKeyAndExpectedCost(t *testing.T) {
+	api := newScriptedAPI(t, bare(202, acceptedJSON))
+	_, err := api.client(t).CreateTask(context.Background(), CreateTaskInput{
+		Model: "m", Input: map[string]any{"prompt": "a lighthouse"}, ExpectedCost: "0.05",
+	}, "my-key-1")
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	seen := api.only(t)
+	if seen.header.Get("Idempotency-Key") != "my-key-1" {
+		t.Errorf("Idempotency-Key = %q", seen.header.Get("Idempotency-Key"))
+	}
+	if seen.json(t)["expectedCost"] != "0.05" {
+		t.Errorf("body = %s", seen.body)
+	}
+}
+
+func TestCreateTaskRefusesBadArgumentsBeforeSending(t *testing.T) {
+	api := newScriptedAPI(t)
+	client := api.client(t)
+	cases := []struct {
+		name  string
+		input CreateTaskInput
+		key   string
+	}{
+		{"no model", CreateTaskInput{}, ""},
+		{"zero expected cost", CreateTaskInput{Model: "m", ExpectedCost: "0"}, ""},
+		{"malformed expected cost", CreateTaskInput{Model: "m", ExpectedCost: "1e-3"}, ""},
+		{"key too long", CreateTaskInput{Model: "m"}, strings.Repeat("k", 256)},
+		{"key with a line break", CreateTaskInput{Model: "m"}, "a\nb"},
+	}
+	for _, tc := range cases {
+		if _, err := client.CreateTask(context.Background(), tc.input, tc.key); err == nil {
+			t.Errorf("%s: no error", tc.name)
+		}
+	}
+	if len(api.requests()) != 0 {
+		t.Errorf("requests were sent: %v", api.requests())
+	}
+}
+
+// The duplicate-submit guarantee: an ambiguous failure is retried under the SAME key, so the server
+// can answer with the original task instead of creating a second one.
+func TestAnAmbiguousCreateIsRetriedWithTheSameKeyAndCreatesOnce(t *testing.T) {
+	var mu sync.Mutex
+	created := map[string]int{}
+	var keys []string
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		attempts++
+		key := r.Header.Get("Idempotency-Key")
+		keys = append(keys, key)
+		if _, ok := created[key]; !ok {
+			created[key] = len(created) + 1
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if attempts == 1 {
+			// The task was created, but the answer is lost behind a 503.
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"temporarily unavailable","type":"api_error","code":"unavailable","param":null}}`))
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprintf(w, `{"taskId":"sr_%d","id":"sr_%d","model":"m","state":"queued","estimatedCost":"0.05","createdAt":"2026-12-01T10:00:00Z"}`,
+			created[key], created[key])
+	}))
+	defer server.Close()
+	client, _ := New(Options{APIKey: testKey, BaseURL: server.URL, Sleep: func(ctx context.Context, _ time.Duration) error { return ctx.Err() }})
+
+	result, err := client.CreateTask(context.Background(), CreateTaskInput{Model: "m"}, "")
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if len(keys) != 2 || keys[0] != keys[1] || keys[0] == "" {
+		t.Errorf("keys across attempts = %v, want the same key twice", keys)
+	}
+	if len(created) != 1 || result.TaskID != "sr_1" {
+		t.Errorf("created %d tasks (%v), result %s; want exactly one", len(created), created, result.TaskID)
+	}
+}
+
+func TestANetworkFailureOnCreateIsRetriedWithTheSameKey(t *testing.T) {
+	var keys []string
+	calls := 0
+	client, _ := New(Options{
+		APIKey: testKey, BaseURL: "https://api.example.invalid",
+		Sleep: func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
+		HTTPClient: doerFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			keys = append(keys, req.Header.Get("Idempotency-Key"))
+			if calls == 1 {
+				return nil, errors.New("connection reset by peer")
+			}
+			return &http.Response{StatusCode: 202, Header: http.Header{}, Body: bodyOf(acceptedJSON), Request: req}, nil
+		}),
+	})
+	if _, err := client.CreateTask(context.Background(), CreateTaskInput{Model: "m"}, ""); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if len(keys) != 2 || keys[0] != keys[1] {
+		t.Errorf("keys = %v", keys)
+	}
+}
+
+// 402, 403, 404, 409 and the concurrency limit are answers, not blips: one request, no sleep.
+func TestRejectionsAreNeverRetried(t *testing.T) {
+	cases := []struct {
+		name   string
+		answer scripted
+		want   error
+	}{
+		{"insufficient balance", v1Failed(402, "api_error", "task_creation_failed", "insufficient balance"), ErrInsufficientBalance},
+		{"spend cap", v1Failed(402, "insufficient_quota", "spend_cap_exceeded", "key spend cap exceeded"), ErrSpendCapExceeded},
+		{"model not allowed", v1Failed(403, "api_error", "task_creation_failed", "model not allowed for this API key"), ErrModelNotAllowed},
+		{"price changed", v1Failed(409, "api_error", "task_creation_failed", "review the updated price"), ErrPriceChanged},
+		{"idempotency conflict", v1Failed(409, "api_error", "task_creation_failed", "use a new idempotency key for a different request"), ErrIdempotencyConflict},
+		{"too many active tasks", v1Failed(429, "api_error", "task_creation_failed", "too many active tasks, wait for a running task to finish"), ErrConcurrencyLimit},
+		{"bad request", v1Failed(400, "invalid_request_error", "invalid_request", "model is required"), nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newScriptedAPI(t, tc.answer)
+			_, err := api.client(t).CreateTask(context.Background(), CreateTaskInput{Model: "m"}, "")
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("err = %T %v", err, err)
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Errorf("errors.Is(%v, %v) = false", err, tc.want)
+			}
+			if apiErr.RequestID != "req_v1" || apiErr.Type == "" || apiErr.ErrorCode == "" {
+				t.Errorf("details lost: %+v", apiErr)
+			}
+			if len(api.requests()) != 1 || api.sleepCount() != 0 {
+				t.Errorf("%d requests, %d sleeps; want 1 and 0", len(api.requests()), api.sleepCount())
+			}
+		})
+	}
+}
+
+func TestRateLimitsAndServerErrorsAreRetriedAtMostTwice(t *testing.T) {
+	api := newScriptedAPI(t,
+		v1Failed(429, "rate_limit_error", "rate_limit_exceeded", "slow down"),
+		v1Failed(500, "api_error", "invalid_response", "boom"),
+		v1Failed(502, "api_error", "upstream_error", "bad gateway"),
+	)
+	_, err := api.client(t).GetTask(context.Background(), "sr_1")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != 502 {
+		t.Fatalf("err = %v", err)
+	}
+	if len(api.requests()) != 3 || api.sleepCount() != 2 {
+		t.Errorf("%d requests, %d sleeps; want 3 and 2", len(api.requests()), api.sleepCount())
+	}
+}
+
+func TestRetryAfterIsHonouredButNeverSleptPastAMinute(t *testing.T) {
+	short := newScriptedAPI(t,
+		scripted{status: 429, header: map[string]string{"Retry-After": "3"}, body: `{"error":{"message":"slow","type":"rate_limit_error","code":"rate_limit_exceeded"}}`},
+		bare(200, taskJSON),
+	)
+	if _, err := short.client(t).GetTask(context.Background(), "sr_1"); err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if len(short.sleeps) != 1 || short.sleeps[0] != 3*time.Second {
+		t.Errorf("sleeps = %v, want [3s]", short.sleeps)
+	}
+
+	long := newScriptedAPI(t,
+		scripted{status: 429, header: map[string]string{"Retry-After": "120"}, body: `{"error":{"message":"slow","type":"rate_limit_error","code":"rate_limit_exceeded"}}`},
+	)
+	_, err := long.client(t).GetTask(context.Background(), "sr_1")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.RetryAfter != 2*time.Minute || !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("err = %v", err)
+	}
+	if long.sleepCount() != 0 {
+		t.Error("a two-minute Retry-After was slept through")
+	}
+}
+
+func TestBackoffDoublesFromHalfASecondAndStopsAtEight(t *testing.T) {
+	client, _ := New(Options{APIKey: testKey, Rand: func() float64 { return 0.5 }})
+	want := []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second}
+	for attempt, expected := range want {
+		if got := client.backoff(attempt, 0); got != expected {
+			t.Errorf("backoff(%d) = %v, want %v", attempt, got, expected)
+		}
+	}
+	jittery, _ := New(Options{APIKey: testKey, Rand: func() float64 { return 1 }})
+	if got := jittery.backoff(10, 0); got > maxRetryDelay {
+		t.Errorf("jitter pushed the delay past the cap: %v", got)
+	}
+}
+
+func TestMaxRetriesMinusOneDisablesRetries(t *testing.T) {
+	api := newScriptedAPI(t, v1Failed(503, "api_error", "unavailable", "later"))
+	client, _ := New(Options{APIKey: testKey, BaseURL: api.server.URL, MaxRetries: -1})
+	if _, err := client.GetTask(context.Background(), "sr_1"); err == nil {
+		t.Fatal("expected the 503")
+	}
+	if len(api.requests()) != 1 {
+		t.Errorf("%d requests", len(api.requests()))
+	}
+}
+
+func TestANonJSONGatewayPageBecomesATypedError(t *testing.T) {
+	page := scripted{status: 502, header: map[string]string{"Content-Type": "text/html"}, body: "<html><body>Bad gateway</body></html>"}
+	api := newScriptedAPI(t, page, page, page)
+	_, err := api.client(t).GetBalance(context.Background())
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != 502 || !strings.Contains(apiErr.Message, "Bad gateway") {
+		t.Fatalf("err = %v", err)
+	}
+	if len(api.requests()) != 3 {
+		t.Errorf("a 502 page was tried %d times, want 3", len(api.requests()))
+	}
+}
+
+// Transport success is not call success: an envelope with a failure code on HTTP 200 is an error.
+func TestAnEnvelopeFailureOnHTTP200IsAnError(t *testing.T) {
+	api := newScriptedAPI(t, scripted{status: 200, body: `{"code":40201,"msg":"insufficient balance","request_id":"req_x"}`})
+	_, err := api.client(t).GetBalance(context.Background())
+	if !errors.Is(err, ErrInsufficientBalance) {
+		t.Fatalf("err = %v", err)
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.RequestID != "req_x" {
+		t.Errorf("request id = %q", apiErr.RequestID)
+	}
+}
+
+func TestASuccessWithoutDataIsAnError(t *testing.T) {
+	api := newScriptedAPI(t, scripted{status: 200, header: map[string]string{"X-Request-Id": "req_h"}, body: `{"code":200,"msg":"success"}`})
+	_, err := api.client(t).GetBalance(context.Background())
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.RequestID != "req_h" {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// -- Reading and waiting -------------------------------------------------------
+
+func TestGetTaskDecodesTheRecord(t *testing.T) {
+	api := newScriptedAPI(t, bare(200, taskJSON))
+	task, err := api.client(t).GetTask(context.Background(), "sr_1")
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if task.InFlight() || task.Err() != nil || !task.Settled || task.Cost != "0.040000000" {
+		t.Errorf("task = %+v", task)
+	}
+	if task.Retention == nil || task.Retention.Source != "platform" || task.ContentState != ContentPresent {
+		t.Errorf("retention = %+v, content %q", task.Retention, task.ContentState)
+	}
+	if ready := task.ReadyAssets(); len(ready) != 1 || ready[0].Key != "out_0" {
+		t.Errorf("ready = %+v", ready)
+	}
+	if urls := task.Output.URLs(); len(urls) != 1 || urls[0] != "https://media.example/out_0.png" {
+		t.Errorf("urls = %v", urls)
+	}
+	if path := api.only(t).path(); path != "/v1/tasks/sr_1" {
+		t.Errorf("path = %s", path)
+	}
+}
+
+func TestOutputURLsReadTheCommonResultShapes(t *testing.T) {
+	cases := map[string][]string{
+		`{"images":["https://a.example/1.png","https://a.example/2.png"]}`: {"https://a.example/1.png", "https://a.example/2.png"},
+		`{"videos":[{"url":"https://a.example/v.mp4"}]}`:                   {"https://a.example/v.mp4"},
+		`{"resultUrls":["https://a.example/r"],"text":"ignored"}`:          {"https://a.example/r"},
+		`{"url":"https://not.a.list.example"}`:                             nil,
+		`["https://top.level.array.example"]`:                              nil,
+	}
+	for raw, want := range cases {
+		var output TaskOutput
+		if err := json.Unmarshal([]byte(raw), &output); err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+		if got := output.URLs(); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("%s: URLs() = %v, want %v", raw, got, want)
+		}
+		again, _ := json.Marshal(output)
+		if string(again) != raw {
+			t.Errorf("the raw output did not round-trip: %s", again)
+		}
+	}
+	var none *TaskOutput
+	if none.URLs() != nil {
+		t.Error("a nil output has URLs")
+	}
+}
+
+func TestAFailedTaskExposesItsFailure(t *testing.T) {
+	record := `{"taskId":"sr_9","model":"m","state":"failed","cost":"0","settled":true,"errorCode":"submission_rejected",
+		"errorMessage":"rejected before running","createdAt":"2026-12-01T10:00:00Z","deadlineAt":"2026-12-01T10:20:00Z",
+		"contentState":"present","retention":{"outputsExpireAt":"2026-12-08T10:00:00Z","promptsExpireAt":"2026-12-08T10:00:00Z","source":"platform"}}`
+	var task Task
+	if err := json.Unmarshal([]byte(record), &task); err != nil {
+		t.Fatal(err)
+	}
+	err := task.Err()
+	var failure *TaskFailedError
+	if !errors.As(err, &failure) || !errors.Is(err, ErrTaskFailed) {
+		t.Fatalf("err = %v", err)
+	}
+	if failure.TaskID() != "sr_9" || failure.ErrorCode() != ErrorCodeSubmissionRejected || !failure.Settled() ||
+		failure.Cost() != "0" || failure.ErrorMessage() == "" || !strings.Contains(err.Error(), "submission_rejected") {
+		t.Errorf("failure = %+v", failure)
+	}
+}
+
+// pollingDoer answers every GET with the next record of a script and then repeats the last one.
+func pollingDoer(records ...string) (HTTPDoer, *atomic.Int64) {
+	var calls atomic.Int64
+	return doerFunc(func(req *http.Request) (*http.Response, error) {
+		n := int(calls.Add(1)) - 1
+		if n >= len(records) {
+			n = len(records) - 1
+		}
+		status := 200
+		body := records[n]
+		if strings.HasPrefix(body, "HTTP ") {
+			status, _ = strconv.Atoi(body[5:8])
+			body = body[9:]
+		}
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: bodyOf(body), Request: req}, nil
+	}), &calls
+}
+
+func fastWait() WaitOptions {
+	return WaitOptions{Timeout: 2 * time.Second, Interval: time.Millisecond, MaxInterval: time.Millisecond}
+}
+
+func TestWaitKeepsPollingThroughReviewAndTransientErrors(t *testing.T) {
+	underReview := strings.Replace(runningTaskJSON("sr_r"), `"state":"running"`, `"state":"queued","errorCode":"review_pending"`, 1)
+	doer, calls := pollingDoer(
+		underReview,
+		`HTTP 503 {"error":{"message":"task history temporarily unavailable","type":"api_error","code":"unavailable"}}`,
+		runningTaskJSON("sr_r"),
+		taskJSON,
+	)
+	client, _ := New(Options{APIKey: testKey, BaseURL: "https://api.example.invalid", HTTPClient: doer, MaxRetries: -1})
+
+	var review Task
+	_ = json.Unmarshal([]byte(underReview), &review)
+	if !review.UnderReview() || review.Err() != nil {
+		t.Errorf("a task under review must read as in flight and not failed: %+v", review)
+	}
+
+	task, err := client.WaitForTerminal(context.Background(), "sr_r", fastWait())
+	if err != nil {
+		t.Fatalf("WaitForTerminal: %v", err)
+	}
+	if task.State != StateSucceeded || calls.Load() != 4 {
+		t.Errorf("state %s after %d polls", task.State, calls.Load())
+	}
+}
+
+func TestWaitReturnsAFailedTaskWithoutAnError(t *testing.T) {
+	failedTask := strings.Replace(taskJSON, `"state":"succeeded"`, `"state":"expired"`, 1)
+	doer, _ := pollingDoer(failedTask)
+	client, _ := New(Options{APIKey: testKey, BaseURL: "https://api.example.invalid", HTTPClient: doer})
+	task, err := client.WaitForTerminal(context.Background(), "sr_1", fastWait())
+	if err != nil || task.State != StateExpired || task.Err() == nil {
+		t.Fatalf("task %+v, err %v", task, err)
+	}
+}
+
+func TestWaitHoldsForPendingOutputsUnlessAskedNotTo(t *testing.T) {
+	pending := strings.Replace(taskJSON, `"height":1024}`, `"height":1024,"pending":true}`, 1)
+	doer, calls := pollingDoer(pending, taskJSON)
+	client, _ := New(Options{APIKey: testKey, BaseURL: "https://api.example.invalid", HTTPClient: doer})
+	if _, err := client.WaitForTerminal(context.Background(), "sr_1", fastWait()); err != nil || calls.Load() != 2 {
+		t.Fatalf("err %v after %d polls", err, calls.Load())
+	}
+
+	doer, calls = pollingDoer(pending)
+	client, _ = New(Options{APIKey: testKey, BaseURL: "https://api.example.invalid", HTTPClient: doer})
+	opts := fastWait()
+	opts.AcceptPendingAssets = true
+	task, err := client.WaitForTerminal(context.Background(), "sr_1", opts)
+	if err != nil || !task.HasPendingAssets() || calls.Load() != 1 {
+		t.Fatalf("err %v, pending %v, polls %d", err, task.HasPendingAssets(), calls.Load())
+	}
+}
+
+// With no timeout of its own, the wait ends at the task's deadlineAt plus the grace. A task whose
+// deadline is long past therefore ends the wait quickly, and the error carries the task ID.
+func TestTheDefaultWaitFollowsTheTasksDeadline(t *testing.T) {
+	past := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	record := strings.Replace(runningTaskJSON("sr_late"), `"deadlineAt":"2026-12-01T10:20:00Z"`, `"deadlineAt":"`+past+`"`, 1)
+	doer, _ := pollingDoer(record)
+	client, _ := New(Options{APIKey: testKey, BaseURL: "https://api.example.invalid", HTTPClient: doer})
+
+	started := time.Now()
+	_, err := client.WaitForTerminal(context.Background(), "sr_late", WaitOptions{Interval: time.Millisecond, MaxInterval: 10 * time.Millisecond})
+	var timeout *WaitTimeoutError
+	if !errors.As(err, &timeout) || timeout.TaskID != "sr_late" || timeout.LastState != StateRunning {
+		t.Fatalf("err = %v", err)
+	}
+	if !errors.Is(err, ErrWaitTimeout) || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "do not resubmit") {
+		t.Errorf("the timeout error lost its identity: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Errorf("the wait ignored the task deadline and ran %v", elapsed)
+	}
+}
+
+// hangingDoer simulates a server that accepts a request and never answers.
+type hangingDoer struct{ calls atomic.Int64 }
+
+func (d *hangingDoer) Do(req *http.Request) (*http.Response, error) {
+	d.calls.Add(1)
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+// One stalled poll is not a verdict; the error when the budget really runs out carries the task ID.
+func TestWaitForTerminalKeepsPollingWhenOnePollTimesOut(t *testing.T) {
+	doer := &hangingDoer{}
+	client, _ := New(Options{
+		APIKey: testKey, BaseURL: "https://api.example.invalid", HTTPClient: doer,
+		RequestTimeout: 20 * time.Millisecond, MaxRetries: -1,
+	})
+	_, err := client.WaitForTerminal(context.Background(), "sr_abc", WaitOptions{
+		Timeout: 400 * time.Millisecond, Interval: 5 * time.Millisecond, MaxInterval: 5 * time.Millisecond,
+	})
+	if polls := doer.calls.Load(); polls < 4 {
+		t.Errorf("only %d polls: one timed-out poll ended the whole wait", polls)
+	}
+	var timeout *WaitTimeoutError
+	if !errors.As(err, &timeout) || timeout.TaskID != "sr_abc" {
+		t.Fatalf("err = %T %v", err, err)
+	}
+}
+
+func TestWaitForTerminalStopsOnAnAnswerFromTheServer(t *testing.T) {
+	doer, calls := pollingDoer(`HTTP 404 {"error":{"message":"task not found","type":"invalid_request_error","code":"not_found"}}`)
+	client, _ := New(Options{APIKey: testKey, BaseURL: "https://api.example.invalid", HTTPClient: doer})
+	_, err := client.WaitForTerminal(context.Background(), "sr_gone", fastWait())
+	if !errors.Is(err, ErrNotFound) || calls.Load() != 1 {
+		t.Fatalf("err %v after %d polls", err, calls.Load())
+	}
+}
+
+func TestWaitForTerminalReturnsTheCallersOwnCancellation(t *testing.T) {
+	client, _ := New(Options{APIKey: testKey, BaseURL: "https://api.example.invalid", HTTPClient: &hangingDoer{}, MaxRetries: -1})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+	_, err := client.WaitForTerminal(ctx, "sr_abc", WaitOptions{Timeout: 10 * time.Second})
+	var timeout *WaitTimeoutError
+	if !errors.Is(err, context.Canceled) || errors.As(err, &timeout) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestBlankIDsAreRefusedBeforeSending(t *testing.T) {
+	api := newScriptedAPI(t)
+	client := api.client(t)
+	ctx := context.Background()
+	checks := []error{}
+	_, err := client.GetTask(ctx, " ")
+	checks = append(checks, err)
+	_, err = client.WaitForTerminal(ctx, "", WaitOptions{})
+	checks = append(checks, err)
+	_, err = client.PurgeTask(ctx, "")
+	checks = append(checks, err)
+	_, err = client.RetryTask(ctx, "", "")
+	checks = append(checks, err)
+	_, err = client.CreateDownloadURL(ctx, "", "")
+	checks = append(checks, err)
+	_, err = client.CommitUpload(ctx, "a\nb")
+	checks = append(checks, err)
+	_, err = client.GetModel(ctx, "a//b")
+	checks = append(checks, err)
+	_, err = client.Quote(ctx, CreateTaskInput{})
+	checks = append(checks, err)
+	_, err = client.ImportFile(ctx, "", "")
+	checks = append(checks, err)
+	for i, err := range checks {
+		if err == nil {
+			t.Errorf("check %d: no error", i)
+		}
+	}
+	if len(api.requests()) != 0 {
+		t.Errorf("requests were sent: %v", api.requests())
+	}
+}
+
+// -- Listing -------------------------------------------------------------------
+
+func listPage(ids []string, more bool, next string) scripted {
+	records := make([]string, len(ids))
+	for i, id := range ids {
+		records[i] = runningTaskJSON(id)
+	}
+	return bare(200, fmt.Sprintf(`{"object":"list","data":[%s],"has_more":%v,"next_cursor":%q}`,
+		strings.Join(records, ","), more, next))
+}
+
+func TestListTasksSendsEveryFilter(t *testing.T) {
+	api := newScriptedAPI(t, listPage([]string{"sr_1"}, false, ""))
+	list, err := api.client(t).ListTasks(context.Background(), ListTasksOptions{
+		Limit: 10, Cursor: "c1", State: "succeeded,failed", Model: "m1,m2",
+		From: "2026-12-01", To: "2026-12-02T00:00:00Z", ID: "sr_1", Query: "req_1",
+	})
+	if err != nil {
+		t.Fatalf("ListTasks: %v", err)
+	}
+	seen := api.only(t)
+	if seen.path() != "/v1/tasks" {
+		t.Errorf("path = %s", seen.path())
+	}
+	want := "cursor=c1&from=2026-12-01&id=sr_1&limit=10&model=m1%2Cm2&q=req_1&state=succeeded%2Cfailed&to=2026-12-02T00%3A00%3A00Z"
+	if got := seen.query().Encode(); got != want {
+		t.Errorf("query = %s\n want   %s", got, want)
+	}
+	if list.Object != "list" || len(list.Data) != 1 || list.HasMore || list.NextCursor != "" {
+		t.Errorf("list = %+v", list)
+	}
+	if _, err := api.client(t).ListTasks(context.Background(), ListTasksOptions{Limit: -1}); err == nil {
+		t.Error("a negative limit was sent")
+	}
+}
+
+func TestAnInvalidFilterIsReturnedWithItsReasonAndNotRetried(t *testing.T) {
+	api := newScriptedAPI(t, failed(400, 400, `{"reason":"INVALID_FILTER"}`, nil))
+	_, err := api.client(t).ListTasks(context.Background(), ListTasksOptions{From: "yesterday"})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Reason != ReasonInvalidFilter || apiErr.Code != 400 {
+		t.Fatalf("err = %v", err)
+	}
+	if len(api.requests()) != 1 {
+		t.Errorf("%d requests", len(api.requests()))
+	}
+}
+
+func TestEachTaskFollowsTheCursorAndRepeatsTheFilters(t *testing.T) {
+	api := newScriptedAPI(t,
+		listPage([]string{"sr_1", "sr_2"}, true, "c2"),
+		listPage([]string{"sr_3"}, false, ""),
+	)
+	var ids []string
+	err := api.client(t).EachTask(context.Background(), ListTasksOptions{State: "succeeded"}, func(task Task) bool {
+		ids = append(ids, task.TaskID)
+		return true
+	})
+	if err != nil || strings.Join(ids, ",") != "sr_1,sr_2,sr_3" {
+		t.Fatalf("ids %v, err %v", ids, err)
+	}
+	seen := api.requests()
+	if seen[1].query().Get("cursor") != "c2" || seen[1].query().Get("state") != "succeeded" {
+		t.Errorf("second page query = %s", seen[1].query().Encode())
+	}
+}
+
+func TestTasksIteratorStopsEarlyAndReportsAFailedPage(t *testing.T) {
+	api := newScriptedAPI(t, listPage([]string{"sr_1", "sr_2"}, true, "c2"))
+	count := 0
+	for task, err := range api.client(t).Tasks(context.Background(), ListTasksOptions{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		count++
+		if task.TaskID == "sr_1" {
+			break
+		}
+	}
+	if count != 1 || len(api.requests()) != 1 {
+		t.Errorf("iterated %d, requests %d", count, len(api.requests()))
+	}
+
+	failing := newScriptedAPI(t, listPage([]string{"sr_1"}, true, "c2"), v1Failed(403, "permission_error", "forbidden", "this key lacks read_tasks"))
+	var errs []error
+	for _, err := range failing.client(t).Tasks(context.Background(), ListTasksOptions{}) {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) != 1 || !errors.Is(errs[0], ErrMissingCapability) {
+		t.Errorf("errs = %v", errs)
+	}
+}
+
+func TestEachTaskRefusesACursorThatRepeats(t *testing.T) {
+	api := newScriptedAPI(t, listPage([]string{"sr_1"}, true, "c2"), listPage([]string{"sr_2"}, true, "c2"))
+	err := api.client(t).EachTask(context.Background(), ListTasksOptions{}, func(Task) bool { return true })
+	if err == nil || !strings.Contains(err.Error(), "cursor") {
+		t.Fatalf("err = %v", err)
+	}
+	if api.client(t).EachTask(context.Background(), ListTasksOptions{}, nil) == nil {
+		t.Error("a nil callback was accepted")
+	}
+}
+
+// -- Purge and retry ----------------------------------------------------------------
+
+func TestPurgeTaskDeletesTheContentOnTheUnifiedSurface(t *testing.T) {
+	api := newScriptedAPI(t,
+		v1Failed(503, "invalid_request_error", "purge_failed", "temporarily unavailable"),
+		bare(200, `{"taskId":"sr_1","contentState":"purged","contentRemovedBy":"user","purgedAt":"2026-12-01T11:00:00Z","billingRetained":true,"mediaDeletionPending":true}`),
+	)
+	result, err := api.client(t).PurgeTask(context.Background(), "sr_1")
+	if err != nil {
+		t.Fatalf("PurgeTask: %v", err)
+	}
+	seen := api.requests()
+	if len(seen) != 2 || seen[1].method != http.MethodDelete || seen[1].path() != "/v1/tasks/sr_1/content" {
+		t.Errorf("requests = %v", seen)
+	}
+	if result.ContentState != ContentPurged || !result.BillingRetained || !result.MediaDeletionPending || result.PurgedAt == nil {
+		t.Errorf("result = %+v", result)
+	}
+
+	busy := newScriptedAPI(t, v1Failed(409, "invalid_request_error", "purge_failed", "task is still running"))
+	if _, err := busy.client(t).PurgeTask(context.Background(), "sr_1"); err == nil || len(busy.requests()) != 1 {
+		t.Errorf("a 409 purge was retried or accepted: %v", err)
+	}
+}
+
+func TestRetryTaskSendsAKeyAndTheOptionalExpectedCost(t *testing.T) {
+	api := newScriptedAPI(t, okData(`{"taskId":"sr_2","sourceTaskId":"sr_1","state":"queued","estimatedCost":"0.05"}`))
+	result, err := api.client(t).RetryTaskWith(context.Background(), "sr_1", RetryOptions{ExpectedCost: "0.05"})
+	if err != nil {
+		t.Fatalf("RetryTaskWith: %v", err)
+	}
+	seen := api.only(t)
+	if seen.path() != "/api/v1/jobs/retry" || fmt.Sprint(seen.json(t)) != "map[expectedCost:0.05 taskId:sr_1]" {
+		t.Errorf("request = %s %s", seen.uri, seen.body)
+	}
+	if !uuidV4.MatchString(seen.header.Get("Idempotency-Key")) || result.IdempotencyKey != seen.header.Get("Idempotency-Key") {
+		t.Errorf("key = %q", seen.header.Get("Idempotency-Key"))
+	}
+	if result.TaskID != "sr_2" || result.SourceTaskID != "sr_1" {
+		t.Errorf("result = %+v", result)
+	}
+
+	client := newScriptedAPI(t).client(t)
+	if _, err := client.RetryTask(context.Background(), "sr_1", strings.Repeat("k", 201)); err == nil {
+		t.Error("a 201-character retry key was accepted")
+	}
+	if _, err := client.RetryTaskWith(context.Background(), "sr_1", RetryOptions{ExpectedCost: "-1"}); err == nil {
+		t.Error("a negative expectedCost was accepted")
+	}
+}
+
+func TestARetryThatCannotRunCarriesItsReason(t *testing.T) {
+	api := newScriptedAPI(t, failed(409, 409, `{"reason":"RETRY_UNAVAILABLE"}`, nil))
+	_, err := api.client(t).RetryTask(context.Background(), "sr_1", "k")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Reason != ReasonRetryUnavailable || errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(api.requests()) != 1 {
+		t.Error("a 409 retry was resent")
+	}
+}
+
+// -- Account ------------------------------------------------------------------------
+
+func TestGetBalance(t *testing.T) {
+	api := newScriptedAPI(t, okData(`{"balance":"12.500000000","available":"12.500000000","held":"0.250000000","currency":"USD"}`))
+	balance, err := api.client(t).GetBalance(context.Background())
+	if err != nil {
+		t.Fatalf("GetBalance: %v", err)
+	}
+	if balance.Available != "12.500000000" || balance.Balance != balance.Available || balance.Held != "0.250000000" || balance.Currency != "USD" {
+		t.Errorf("balance = %+v", balance)
+	}
+	if path := api.only(t).path(); path != "/api/v1/chat/credit" {
+		t.Errorf("path = %s", path)
+	}
+}
+
+func TestAMissingCapabilityIsNotABalanceProblem(t *testing.T) {
+	api := newScriptedAPI(t, failed(403, 403, "", nil))
+	_, err := api.client(t).GetBalance(context.Background())
+	if !errors.Is(err, ErrMissingCapability) || !errors.Is(err, ErrPermission) || errors.Is(err, ErrInsufficientBalance) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestGetUsage(t *testing.T) {
+	api := newScriptedAPI(t, okData(`{"from":"2026-11-01","to":"2026-11-30","timeZone":"UTC","totalCalls":3,"totalSpend":"0.12",
+		"pendingCalls":1,"heldUsd":"0.04",
+		"days":[{"day":"2026-11-02","calls":3,"succeeded":2,"failed":1,"spend":"0.12"}],
+		"models":[{"model":"m","lastUsedAt":"2026-11-02T10:00:00Z","calls":3,"succeeded":2,"failed":1,"spend":"0.12"}],
+		"origins":[{"origin":"api","calls":3,"succeeded":2,"failed":1,"spend":"0.12"}],
+		"keys":[{"apiKeyId":"key_1","calls":3,"succeeded":2,"failed":1,"spend":"0.12"}]}`))
+	report, err := api.client(t).GetUsage(context.Background(), UsageOptions{From: "2026-11-01", To: "2026-11-30", Model: "m", State: "succeeded", Origin: "api"})
+	if err != nil {
+		t.Fatalf("GetUsage: %v", err)
+	}
+	seen := api.only(t)
+	if seen.path() != "/api/v1/usage" || seen.query().Encode() != "from=2026-11-01&model=m&origin=api&state=succeeded&to=2026-11-30" {
+		t.Errorf("request = %s", seen.uri)
+	}
+	if report.TotalSpend != "0.12" || report.PendingCalls != 1 || report.HeldUSD != "0.04" || report.TimeZone != "UTC" ||
+		report.Days[0].Spend != "0.12" || report.Models[0].LastUsedAt == nil || report.Origins[0].Origin != "api" ||
+		report.Keys[0].APIKeyID != "key_1" || report.Keys[0].Calls != 3 {
+		t.Errorf("report = %+v", report)
+	}
+}
+
+// -- Models -------------------------------------------------------------------------
+
+func TestModelReadsUseTheRightSurfaces(t *testing.T) {
+	api := newScriptedAPI(t,
+		okData(`{"total":1,"items":[{"model":"pub/model v1/text-to-image","pricing":[{"unit":"per_image","price":"0.04","currency":"USD"}]}]}`),
+		okData(`{"model":"pub/model v1/text-to-image","inputSchema":{"type":"object"}}`),
+		bare(200, `{"object":"list","data":[{"id":"pub/model-v1/text-to-image","object":"model","created":1765000000,"owned_by":"pub"}]}`),
+	)
+	client := api.client(t)
+	ctx := context.Background()
+	list, err := client.ListModels(ctx, ListModelsOptions{Modality: "image", IncludeSchema: true})
+	if err != nil || list.Items[0].Pricing[0].Price != "0.04" {
+		t.Fatalf("ListModels: %+v, %v", list, err)
+	}
+	model, err := client.GetModel(ctx, "pub/model v1/text-to-image")
+	if err != nil || string(model.InputSchema) != `{"type":"object"}` {
+		t.Fatalf("GetModel: %+v, %v", model, err)
+	}
+	ids, err := client.ListModelIDs(ctx)
+	if err != nil || ids.Data[0].ID != "pub/model-v1/text-to-image" || ids.Data[0].OwnedBy != "pub" {
+		t.Fatalf("ListModelIDs: %+v, %v", ids, err)
+	}
+	seen := api.requests()
+	if seen[0].uri != "/api/v1/models?includeSchema=1&modality=image" {
+		t.Errorf("list uri = %s", seen[0].uri)
+	}
+	// The slashes of the model ID stay path separators; each segment is escaped on its own.
+	if seen[1].uri != "/api/v1/models/pub/model%20v1/text-to-image" {
+		t.Errorf("model uri = %s", seen[1].uri)
+	}
+	if seen[2].uri != "/v1/models" {
+		t.Errorf("ids uri = %s", seen[2].uri)
+	}
+}
+
+// -- Uploads ------------------------------------------------------------------------
+
 const (
 	testUploadSignature  = "DEADBEEFcafef00d0123456789abcdef0123456789abcdef0123456789abcdef"
 	testUploadCredential = "AKIAIOSFODNN7EXAMPLE%2F20260920%2Fauto%2Fs3%2Faws4_request"
 )
 
-// bodyOf wraps a JSON string as a readable response body.
-func bodyOf(payload string) io.ReadCloser {
-	return io.NopCloser(strings.NewReader(payload))
-}
-
-// TestUploadFailureKeepsThePresignedURLOutOfItsMessage proves that a failed upload does not print
-// an object-storage write authorisation into the error.
-//
-// Why this deserves its own test: that URL is a write credential valid for roughly 20 minutes, with
-// the signature and access key in the query string, and the *url.Error returned when
-// http.Client.Do fails prints the whole thing by default. That line usually goes straight into the
-// application log, so the credential's lifetime becomes the log's retention period. The failure
-// emits no signal at all: an upload error is about as ordinary as log entries get.
+// A failed upload must not print the object-storage write authorisation into its error, and it is
+// restarted with a fresh ticket exactly once.
 func TestUploadFailureKeepsThePresignedURLOutOfItsMessage(t *testing.T) {
-	// A listener closed immediately: its address is guaranteed to be unreachable, which reliably
-	// produces a *url.Error.
 	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	deadURL := dead.URL
 	dead.Close()
 
 	presigned := deadURL + "/sparkray-uploads/fil_abc123.png" +
-		"?X-Amz-Algorithm=AWS4-HMAC-SHA256" +
-		"&X-Amz-Credential=" + testUploadCredential +
-		"&X-Amz-Date=20260920T000000Z&X-Amz-Expires=1200&X-Amz-SignedHeaders=host" +
-		"&X-Amz-Signature=" + testUploadSignature
+		"?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=" + testUploadCredential +
+		"&X-Amz-Date=20260920T000000Z&X-Amz-Expires=1200&X-Amz-SignedHeaders=host&X-Amz-Signature=" + testUploadSignature
 
+	var tickets atomic.Int64
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tickets.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"code":200,"msg":"ok","request_id":"req_1","data":{
-			"fileId":"fil_abc123","uploadUrl":%q,"method":"PUT",
-			"headers":{"Content-Type":"image/png"},
-			"expiresAt":"2030-01-01T00:00:00Z","maxBytes":10485760}}`, presigned)
+		fmt.Fprintf(w, `{"code":200,"msg":"success","request_id":"req_1","data":{
+			"fileId":"fil_abc123","key":"sparkray://f/fil_abc123","uploadUrl":%q,"method":"PUT",
+			"headers":{"Content-Type":"image/png"},"expiresAt":"2030-01-01T00:00:00Z","maxBytes":10485760}}`, presigned)
 	}))
 	defer api.Close()
+	client, _ := New(Options{APIKey: testKey, BaseURL: api.URL})
 
-	client, err := New(Options{APIKey: "sk-test", BaseURL: api.URL})
-	if err != nil {
-		t.Fatalf("build a client: %v", err)
-	}
-
-	_, err = client.Upload(context.Background(), []byte("not really a png"), "image/png")
+	_, err := client.Upload(context.Background(), []byte("not really a png"), "image/png")
 	if err == nil {
 		t.Fatal("uploading to a dead address should fail")
 	}
 	message := err.Error()
-
-	for _, secret := range []string{
-		testUploadSignature,
-		testUploadCredential,
-		"X-Amz-Signature",
-		"X-Amz-Credential",
-		presigned,
-	} {
+	for _, secret := range []string{testUploadSignature, testUploadCredential, "X-Amz-Signature", "X-Amz-Credential", presigned} {
 		if strings.Contains(message, secret) {
 			t.Errorf("the upload error leaks %q.\n  message: %s", secret, message)
 		}
 	}
-
-	// The counter-assertion: the check above must not be satisfied by emptying the error. It still
-	// has to say what failed, or a timeout, a refused connection and a TLS handshake failure all
-	// look identical in production.
-	if !strings.Contains(message, "uploading to object storage") {
-		t.Errorf("the upload error stopped saying what failed: %s", message)
+	if !strings.Contains(message, "uploading to object storage") || !strings.Contains(message, "connection refused") {
+		t.Errorf("the upload error stopped saying what failed and why: %s", message)
 	}
-	if !strings.Contains(message, "connection refused") {
-		t.Errorf("the upload error stopped saying why it failed: %s", message)
-	}
-
-	// The cause must stay in the error chain, or callers cannot tell "the upload timed out" from
-	// "the upload was refused".
 	if errors.Unwrap(err) == nil {
 		t.Error("the upload error has no cause left in its chain")
 	}
+	if got := tickets.Load(); got != 2 {
+		t.Errorf("tickets requested = %d, want 2 (one restart after a network failure)", got)
+	}
 }
 
-// TestRedactedUploadErrorStillReportsATimeout pins that redaction did not sever the error chain:
-// when a ten-minute upload budget runs out, the caller must still recognise a timeout via
-// errors.Is.
 func TestRedactedUploadErrorStillReportsATimeout(t *testing.T) {
 	signed := "https://storage.example/put?X-Amz-Signature=" + testUploadSignature
 	wrapped := withoutSignedURL(&urlErrorStub{op: "Put", url: signed, err: context.DeadlineExceeded}, signed)
-
-	if !errors.Is(wrapped, context.DeadlineExceeded) {
-		t.Errorf("redaction broke errors.Is for a timeout: %v", wrapped)
+	if !errors.Is(wrapped, context.DeadlineExceeded) || strings.Contains(wrapped.Error(), testUploadSignature) {
+		t.Errorf("wrapped = %v", wrapped)
 	}
-	if strings.Contains(wrapped.Error(), testUploadSignature) {
-		t.Errorf("redaction let the signature through: %s", wrapped.Error())
+	if withoutSignedURL(nil, signed) != nil || stripLiteral("x", "") != "x" {
+		t.Error("the nil cases changed")
 	}
 }
 
-// urlErrorStub reproduces how *url.Error renders, so the test above need not open a real
-// connection.
 type urlErrorStub struct {
 	op  string
 	url string
@@ -138,1173 +922,219 @@ func (e *urlErrorStub) Error() string {
 }
 func (e *urlErrorStub) Unwrap() error { return e.err }
 
-// -- 2. Verify the signature first, judge freshness second ------------------
+// uploadAPI serves the whole upload flow: a ticket pointing back at itself, the storage PUT, the
+// commit, and optionally the save to the library.
+type uploadAPI struct {
+	server      *httptest.Server
+	mu          sync.Mutex
+	routes      []string
+	contentType string
+	putLength   int64
+	putChunked  bool
+	putBytes    int
+	putHeader   http.Header
+	saved       map[string]any
+	failPut     bool
+}
 
-func signWebhook(t *testing.T, secret, taskID, timestamp string, body []byte) string {
+func newUploadAPI(t *testing.T, failPut bool) *uploadAPI {
 	t.Helper()
-	digest := sha256.Sum256(body)
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(taskID + "." + timestamp + "." + hex.EncodeToString(digest[:])))
-	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
-}
-
-func webhookHeader(version, timestamp, signature string) http.Header {
-	header := http.Header{}
-	header.Set("X-Webhook-Payload-Version", version)
-	header.Set("X-Webhook-Timestamp", timestamp)
-	header.Set("X-Webhook-Signature", signature)
-	return header
-}
-
-// TestWebhookRejectsABadSignatureBeforeCallingItStale proves that a delivery which is both forged
-// and stale is reported as a signature failure rather than as staleness.
-//
-// Neither order would let the delivery through, so this is not about detection. The damage is that
-// the alert points the wrong way: a forger writes their own timestamp, and an old one gets reported
-// as "stale". Faced with a screen full of staleness, the reasonable operational response is to
-// widen the tolerance - which is precisely the knob that moves those deliveries from rejected to
-// accepted. An attack thus disguises itself as a clock problem and then gets waved through by us.
-func TestWebhookRejectsABadSignatureBeforeCallingItStale(t *testing.T) {
-	const secret = "whsec_test"
-	body := []byte(`{"task_id":"task_real","state":"succeeded"}`)
-	stale := strconv.FormatInt(time.Now().Add(-2*time.Hour).Unix(), 10)
-
-	header := webhookHeader("1", stale, "dGhpcyBpcyBub3QgYSByZWFsIHNpZ25hdHVyZQ==")
-	_, err := VerifyWebhook(secret, header, body, 5*time.Minute)
-
-	if !errors.Is(err, ErrWebhookSignature) {
-		t.Errorf("a forged delivery must be reported as a signature failure, got %v", err)
-	}
-	if errors.Is(err, ErrWebhookStale) {
-		t.Errorf("a forged delivery was reported as merely stale, which is the alert that "+
-			"makes an operator widen the tolerance window: %v", err)
-	}
-}
-
-// TestWebhookStillRejectsAnAuthenticButStaleDelivery is the converse: reordering the checks is not
-// the same as deleting the freshness check. A valid signature with an old timestamp is still stale,
-// and replay protection remains in force.
-func TestWebhookStillRejectsAnAuthenticButStaleDelivery(t *testing.T) {
-	const secret = "whsec_test"
-	body := []byte(`{"task_id":"task_real","state":"succeeded"}`)
-	stale := strconv.FormatInt(time.Now().Add(-2*time.Hour).Unix(), 10)
-
-	header := webhookHeader("1", stale, signWebhook(t, secret, "task_real", stale, body))
-	_, err := VerifyWebhook(secret, header, body, 5*time.Minute)
-
-	if !errors.Is(err, ErrWebhookStale) {
-		t.Errorf("a genuine but old delivery must still be rejected as stale, got %v", err)
-	}
-}
-
-// TestWebhookAcceptsAFreshAuthenticDelivery holds the floor: both checks still do something.
-func TestWebhookAcceptsAFreshAuthenticDelivery(t *testing.T) {
-	const secret = "whsec_test"
-	body := []byte(`{"task_id":"task_real","state":"succeeded"}`)
-	now := strconv.FormatInt(time.Now().Unix(), 10)
-
-	header := webhookHeader("1", now, signWebhook(t, secret, "task_real", now, body))
-	taskID, err := VerifyWebhook(secret, header, body, 5*time.Minute)
-
-	if err != nil {
-		t.Fatalf("a fresh authentic delivery must verify: %v", err)
-	}
-	if taskID != "task_real" {
-		t.Errorf("verified task id = %q, want task_real", taskID)
-	}
-}
-
-// -- 3. Every request identifies its version --------------------------------
-
-type doerFunc func(*http.Request) (*http.Response, error)
-
-func (f doerFunc) Do(req *http.Request) (*http.Response, error) { return f(req) }
-
-// TestEveryRequestIdentifiesItselfWithAVersionedUserAgent proves requests carry a version.
-//
-// Without it net/http sends Go-http-client/1.1, which says only that the caller is a Go program.
-// A question like "which clients are affected by this bug" then turns from a log query into a
-// guess.
-func TestEveryRequestIdentifiesItselfWithAVersionedUserAgent(t *testing.T) {
-	var seen string
-	client, err := New(Options{
-		APIKey:  "sk-test",
-		BaseURL: "https://api.example.invalid/api/v1",
-		HTTPClient: doerFunc(func(req *http.Request) (*http.Response, error) {
-			seen = req.Header.Get("User-Agent")
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       bodyOf(`{"code":200,"msg":"ok","request_id":"r","data":{"taskId":"t"}}`),
-				Request:    req,
-			}, nil
-		}),
-	})
-	if err != nil {
-		t.Fatalf("build a client: %v", err)
-	}
-
-	if _, err := client.GetTask(context.Background(), "task_1"); err != nil {
-		t.Fatalf("GetTask: %v", err)
-	}
-
-	if seen == "" {
-		t.Fatal("the request sent no User-Agent, so net/http substituted Go-http-client/1.1")
-	}
-	if strings.HasPrefix(seen, "Go-http-client") {
-		t.Fatalf("the request went out as the net/http default %q", seen)
-	}
-	if want := "SparkRay-Go/" + Version; seen != want {
-		t.Errorf("User-Agent = %q, want %q", seen, want)
-	}
-	// The version has to be a real version: an empty string would satisfy the equality above too.
-	if strings.TrimSpace(Version) == "" || !strings.Contains(seen, ".") {
-		t.Errorf("User-Agent %q carries no version number", seen)
-	}
-}
-
-// TestCallerHeadersStillWin pins that the User-Agent is a default rather than a hard-coded value:
-// anyone embedding this client in their own SDK must be able to replace it.
-func TestCallerHeadersStillWin(t *testing.T) {
-	var seen string
-	client, err := New(Options{
-		APIKey:  "sk-test",
-		BaseURL: "https://api.example.invalid/api/v1",
-		HTTPClient: doerFunc(func(req *http.Request) (*http.Response, error) {
-			seen = req.Header.Get("Idempotency-Key")
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       bodyOf(`{"code":200,"msg":"ok","request_id":"r","data":{"taskId":"t","state":"queued"}}`),
-				Request:    req,
-			}, nil
-		}),
-	})
-	if err != nil {
-		t.Fatalf("build a client: %v", err)
-	}
-
-	_, err = client.CreateTask(context.Background(), CreateTaskInput{
-		Model: "m", Input: map[string]any{"prompt": "p"},
-	}, "sparkray-deadbeef", CreateTaskOptions{})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
-	if seen != "sparkray-deadbeef" {
-		t.Errorf("Idempotency-Key = %q, want sparkray-deadbeef", seen)
-	}
-}
-
-// -- 5. One polling timeout does not end the whole wait ---------------------
-
-// hangingDoer simulates a server that accepts a request and never answers: every attempt stalls
-// until its own request timeout.
-type hangingDoer struct{ calls atomic.Int64 }
-
-func (d *hangingDoer) Do(req *http.Request) (*http.Response, error) {
-	d.calls.Add(1)
-	<-req.Context().Done()
-	return nil, req.Context().Err()
-}
-
-// TestWaitForTerminalKeepsPollingWhenOnePollTimesOut proves that one polling timeout does not kill
-// the whole wait, and that the error reported when the budget genuinely runs out carries the taskID.
-//
-// Both halves matter. A ten-minute budget must not be abandoned because the first attempt stalled
-// for thirty seconds - the task is still running and still being billed. And the error has to be a
-// *WaitTimeoutError: the documentation tells callers that a local timeout is not a verdict and to
-// keep the task ID for reconciliation, yet a bare transport error has no TaskID field, losing the
-// id at the very moment it is most needed.
-func TestWaitForTerminalKeepsPollingWhenOnePollTimesOut(t *testing.T) {
-	doer := &hangingDoer{}
-	client, err := New(Options{
-		APIKey:     "sk-test",
-		BaseURL:    "https://api.example.invalid/api/v1",
-		HTTPClient: doer,
-		// Compressed timings so a wait with a realistic budget finishes within half a second.
-		// The semantics are unchanged: every attempt fails on its own request timeout, while the
-		// overall budget far exceeds a single attempt.
-		RequestTimeout: 20 * time.Millisecond,
-		MaxRetries:     -1, // disable do()'s own retries so the poll count reflects only this loop
-	})
-	if err != nil {
-		t.Fatalf("build a client: %v", err)
-	}
-
-	started := time.Now()
-	_, waitErr := client.WaitForTerminal(context.Background(), "task_abc123", WaitOptions{
-		Timeout:     400 * time.Millisecond,
-		Interval:    5 * time.Millisecond,
-		MaxInterval: 5 * time.Millisecond,
-	})
-	elapsed := time.Since(started)
-
-	if polls := doer.calls.Load(); polls < 4 {
-		t.Errorf("only %d poll(s) in a 400ms budget of 20ms requests: one timed-out poll "+
-			"ended the whole wait", polls)
-	}
-	if elapsed < 300*time.Millisecond {
-		t.Errorf("the wait gave up after %v of a 400ms budget", elapsed.Round(time.Millisecond))
-	}
-
-	var timeout *WaitTimeoutError
-	if !errors.As(waitErr, &timeout) {
-		t.Fatalf("a spent wait budget must report *WaitTimeoutError, got %T: %v", waitErr, waitErr)
-	}
-	if timeout.TaskID != "task_abc123" {
-		t.Errorf("the wait timeout lost the task id: %+v", timeout)
-	}
-}
-
-// TestWaitForTerminalStopsOnAnAnswerFromTheServer is the converse: only timeouts may be swallowed.
-// A verdict from the server - a 404 here - goes straight back to the caller; polling an explicit
-// rejection over and over would merely stretch it into ten minutes of silence.
-func TestWaitForTerminalStopsOnAnAnswerFromTheServer(t *testing.T) {
-	var polls atomic.Int64
-	client, err := New(Options{
-		APIKey:  "sk-test",
-		BaseURL: "https://api.example.invalid/api/v1",
-		HTTPClient: doerFunc(func(req *http.Request) (*http.Response, error) {
-			polls.Add(1)
-			return &http.Response{
-				StatusCode: http.StatusNotFound,
-				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       bodyOf(`{"code":40401,"msg":"task not found","request_id":"r","data":null}`),
-				Request:    req,
-			}, nil
-		}),
-	})
-	if err != nil {
-		t.Fatalf("build a client: %v", err)
-	}
-
-	_, waitErr := client.WaitForTerminal(context.Background(), "task_gone", WaitOptions{
-		Timeout:     2 * time.Second,
-		Interval:    5 * time.Millisecond,
-		MaxInterval: 5 * time.Millisecond,
-	})
-
-	var apiErr *APIError
-	if !errors.As(waitErr, &apiErr) {
-		t.Fatalf("a 404 must end the wait as *APIError, got %T: %v", waitErr, waitErr)
-	}
-	if got := polls.Load(); got != 1 {
-		t.Errorf("a 404 was polled %d times; an answer from the server is not a blip", got)
-	}
-}
-
-// TestWaitForTerminalReturnsTheCallersOwnCancellation guards the third case against being absorbed
-// by the two above: when the caller cancels, what comes back is their own error, not our local
-// timeout.
-func TestWaitForTerminalReturnsTheCallersOwnCancellation(t *testing.T) {
-	doer := &hangingDoer{}
-	client, err := New(Options{
-		APIKey:         "sk-test",
-		BaseURL:        "https://api.example.invalid/api/v1",
-		HTTPClient:     doer,
-		RequestTimeout: time.Second,
-		MaxRetries:     -1,
-	})
-	if err != nil {
-		t.Fatalf("build a client: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		cancel()
-	}()
-
-	_, waitErr := client.WaitForTerminal(ctx, "task_abc123", WaitOptions{Timeout: 10 * time.Second})
-
-	if !errors.Is(waitErr, context.Canceled) {
-		t.Errorf("a cancelled caller must get context.Canceled back, got %v", waitErr)
-	}
-	var timeout *WaitTimeoutError
-	if errors.As(waitErr, &timeout) {
-		t.Errorf("a cancelled caller was told our local budget ran out: %v", waitErr)
-	}
-}
-
-// -- Newer endpoints: /chat/credit, /usage, /jobs ---------------------------
-
-// recordingAPI stands up a fake API that records each method and path it receives (query string
-// included) and replays the supplied response bodies in order.
-type recordingAPI struct {
-	server    *httptest.Server
-	mu        sync.Mutex
-	requests  []string
-	responses []string
-}
-
-func newRecordingAPI(t *testing.T, responses ...string) *recordingAPI {
-	t.Helper()
-	api := &recordingAPI{responses: responses}
+	api := &uploadAPI{failPut: failPut}
 	api.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
 		api.mu.Lock()
 		defer api.mu.Unlock()
-		api.requests = append(api.requests, r.Method+" "+r.URL.RequestURI())
-		body := `{"code":200,"msg":"success","request_id":"r","data":{}}`
-		if n := len(api.requests) - 1; n < len(api.responses) {
-			body = api.responses[n]
-		}
+		api.routes = append(api.routes, r.Method+" "+r.URL.Path)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(body))
+		switch r.Method + " " + r.URL.Path {
+		case "POST /api/v1/common/upload-url":
+			var ticket struct {
+				ContentType string `json:"contentType"`
+				Bytes       int64  `json:"bytes"`
+			}
+			_ = json.Unmarshal(raw, &ticket)
+			api.contentType = ticket.ContentType
+			fmt.Fprintf(w, `{"code":200,"msg":"success","request_id":"r","data":{"fileId":"fil_9",
+				"key":"sparkray://f/fil_9","uploadUrl":"%s/storage/fil_9?X-Amz-Signature=abc","method":"PUT",
+				"headers":{"Content-Type":%q,"Content-Length":"%d"},"expiresAt":"2030-01-01T00:00:00Z",
+				"maxBytes":104857600}}`, api.server.URL, ticket.ContentType, ticket.Bytes)
+		case "PUT /storage/fil_9":
+			api.putLength = r.ContentLength
+			api.putChunked = len(r.TransferEncoding) > 0
+			api.putBytes = len(raw)
+			api.putHeader = r.Header.Clone()
+			if api.failPut {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case "POST /api/v1/files/fil_9/commit":
+			_, _ = w.Write([]byte(`{"code":200,"msg":"success","request_id":"r","data":{"fileId":"fil_9",
+				"status":"ready","bytes":5,"contentType":"image/png","sha256":"` + strings.Repeat("a", 64) + `",
+				"uri":"sparkray://f/fil_9","expiresAt":"2030-01-01T00:00:00Z"}}`))
+		case "POST /api/v1/assets":
+			_ = json.Unmarshal(raw, &api.saved)
+			_, _ = w.Write([]byte(`{"code":200,"msg":"success","request_id":"r","data":` + assetJSON + `}`))
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusTeapot)
+		}
 	}))
 	t.Cleanup(api.server.Close)
 	return api
 }
 
-func (a *recordingAPI) seen() []string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append([]string(nil), a.requests...)
-}
-
-func (a *recordingAPI) client(t *testing.T) *Client {
+func (a *uploadAPI) client(t *testing.T) *Client {
 	t.Helper()
-	client, err := New(Options{APIKey: "sk-test", BaseURL: a.server.URL})
+	client, err := New(Options{APIKey: testKey, BaseURL: a.server.URL, MaxRetries: -1})
 	if err != nil {
 		t.Fatalf("build a client: %v", err)
 	}
 	return client
 }
 
-// businessFailureAPI answers HTTP 200 with an envelope whose code is not 200.
-//
-// This is the easiest thing on the platform to get wrong: transport success is not call success.
-// Treated as success, the caller receives a zero-value struct - an empty balance, zero usage, an
-// empty task list - and every one of those zero values is a plausible-looking answer. Hence one
-// test for each of the three newer endpoints.
-func businessFailureAPI(t *testing.T, code int, msg string) *Client {
-	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"code":%d,"msg":%q,"request_id":"req_x","data":null}`, code, msg)
-	}))
-	t.Cleanup(server.Close)
-	client, err := New(Options{APIKey: "sk-test", BaseURL: server.URL, MaxRetries: -1})
+func TestUploadPutsTheBytesWithoutTheAPIKeyAndCommits(t *testing.T) {
+	api := newUploadAPI(t, false)
+	file, err := api.client(t).Upload(context.Background(), []byte("bytes"), "image/png")
 	if err != nil {
-		t.Fatalf("build a client: %v", err)
+		t.Fatalf("Upload: %v", err)
 	}
-	return client
-}
-
-func TestGetBalance(t *testing.T) {
-	api := newRecordingAPI(t, `{"code":200,"msg":"success","request_id":"r","data":{
-		"available":"12.3456","held":"0.5000","total":"12.8456",
-		"funding":{"balanceUsd":"10.0000","heldUsd":"0.5000",
-			"prepaidAvailableUsd":"10.0000","grantAvailableUsd":"2.3456",
-			"cashShortfallUsd":"0","grantsHasMore":false,
-			"credit":{"enabled":true,"limitUsd":"100.0000","availableUsd":"100.0000",
-				"usedUsd":"0","heldUsd":"0","status":"active","version":3,"expiresAt":null},
-			"grants":[{"id":"gr_1","name":"Launch credit","amountUsd":"5.0000",
-				"availableUsd":"2.3456","heldUsd":"0","spentUsd":"2.6544","status":"active",
-				"startsAt":"2026-09-01T00:00:00Z","expiresAt":null,
-				"modelSlugs":[],"customerMemo":"welcome","createdAt":"2026-09-01T00:00:00Z"}]}}}`)
-
-	balance, err := api.client(t).GetBalance(context.Background())
-	if err != nil {
-		t.Fatalf("GetBalance: %v", err)
+	if file.URI != "sparkray://f/fil_9" || file.Status != "ready" {
+		t.Errorf("file = %+v", file)
 	}
-
-	if got := api.seen(); len(got) != 1 || got[0] != "GET /chat/credit" {
-		t.Errorf("requests = %v, want one GET /chat/credit", got)
+	want := "POST /api/v1/common/upload-url,PUT /storage/fil_9,POST /api/v1/files/fil_9/commit"
+	if got := strings.Join(api.routes, ","); got != want {
+		t.Errorf("routes = %s", got)
 	}
-	if balance.Available != "12.3456" || balance.Held != "0.5000" || balance.Total != "12.8456" {
-		t.Errorf("balance = %+v", balance)
-	}
-	if balance.Funding == nil {
-		t.Fatal("the funding breakdown was dropped")
-	}
-	if balance.Funding.GrantAvailableUsd != "2.3456" {
-		t.Errorf("grantAvailableUsd = %q", balance.Funding.GrantAvailableUsd)
-	}
-	if balance.Funding.Credit == nil || balance.Funding.Credit.LimitUsd != "100.0000" {
-		t.Errorf("credit facility = %+v", balance.Funding.Credit)
-	}
-	if balance.Funding.Credit.Version != 3 {
-		t.Errorf("credit version = %d, want 3", balance.Funding.Credit.Version)
-	}
-	if len(balance.Funding.Grants) != 1 || balance.Funding.Grants[0].ID != "gr_1" {
-		t.Fatalf("grants = %+v", balance.Funding.Grants)
-	}
-	// An empty modelSlugs means "every model", not "no models". After decoding it must still be
-	// empty rather than dropped as a missing field - callers rely on len()==0 to tell them this.
-	if got := balance.Funding.Grants[0].ModelSlugs; len(got) != 0 {
-		t.Errorf("modelSlugs = %v, want empty (which means every model)", got)
-	}
-	if balance.Funding.Grants[0].ExpiresAt != nil {
-		t.Errorf("a null expiresAt must decode to nil, got %v", balance.Funding.Grants[0].ExpiresAt)
+	if api.putHeader.Get("Authorization") != "" || api.putHeader.Get("Content-Type") != "image/png" {
+		t.Errorf("PUT headers = %v", api.putHeader)
 	}
 }
 
-func TestGetBalanceDoesNotTreatABusinessFailureAsSuccess(t *testing.T) {
-	_, err := businessFailureAPI(t, 40301, "key cannot read balances").
-		GetBalance(context.Background())
-
+func TestARefusedPutIsNotRestarted(t *testing.T) {
+	api := newUploadAPI(t, true)
+	_, err := api.client(t).Upload(context.Background(), []byte("bytes"), "image/png")
 	var apiErr *APIError
-	if !errors.As(err, &apiErr) {
-		t.Fatalf("HTTP 200 with a non-200 business code must be an *APIError, got %T: %v", err, err)
+	if !errors.As(err, &apiErr) || apiErr.Status != 403 {
+		t.Fatalf("err = %v", err)
 	}
-	if apiErr.Code != 40301 {
-		t.Errorf("code = %d, want 40301", apiErr.Code)
-	}
-	if apiErr.RequestID != "req_x" {
-		t.Errorf("request id = %q, want req_x", apiErr.RequestID)
+	if len(api.routes) != 2 {
+		t.Errorf("routes = %v", api.routes)
 	}
 }
 
-func TestGetUsage(t *testing.T) {
-	api := newRecordingAPI(t, `{"code":200,"msg":"success","request_id":"r","data":{
-		"from":"2026-09-01","to":"2026-09-08","currency":"USD",
-		"totalCalls":42,"totalSpend":"3.1400",
-		"days":[{"day":"2026-09-01","calls":2,"succeeded":1,"failed":1,"spend":"0.2000"}],
-		"models":[{"model":"bytedance/seedance-2.5/text-to-video",
-			"calls":40,"succeeded":40,"failed":0,"spend":"2.9400"}]}}`)
-
-	usage, err := api.client(t).GetUsage(context.Background(), UsageOptions{
-		From: "2026-09-01", To: "2026-09-08",
-	})
-	if err != nil {
-		t.Fatalf("GetUsage: %v", err)
+// Large files are streamed with a declared length rather than sent chunked, which presigned PUTs
+// refuse.
+func TestUploadFileStreamsWithADeclaredLength(t *testing.T) {
+	api := newUploadAPI(t, false)
+	contents := strings.Repeat("w", 4096)
+	path := writeTemp(t, "style.SAFETENSORS", contents)
+	if _, err := api.client(t).UploadFile(context.Background(), path, ""); err != nil {
+		t.Fatalf("upload: %v", err)
 	}
-
-	if got := api.seen(); len(got) != 1 || got[0] != "GET /usage?from=2026-09-01&to=2026-09-08" {
-		t.Errorf("requests = %v", got)
+	if api.contentType != "application/octet-stream" {
+		t.Errorf("content type = %q", api.contentType)
 	}
-	if usage.TotalCalls != 42 || usage.TotalSpend != "3.1400" || usage.Currency != "USD" {
-		t.Errorf("usage = %+v", usage)
-	}
-	// The window the server chose must be readable: with From and To unset it picks its own, and
-	// this is the only place that says what it picked.
-	if usage.From != "2026-09-01" || usage.To != "2026-09-08" {
-		t.Errorf("window = [%s,%s)", usage.From, usage.To)
-	}
-	if len(usage.Days) != 1 || usage.Days[0].Failed != 1 {
-		t.Errorf("days = %+v", usage.Days)
-	}
-	if len(usage.Models) != 1 || usage.Models[0].Spend != "2.9400" {
-		t.Errorf("models = %+v", usage.Models)
+	if api.putLength != int64(len(contents)) || api.putChunked || api.putBytes != len(contents) {
+		t.Errorf("PUT length %d, chunked %v, received %d bytes", api.putLength, api.putChunked, api.putBytes)
 	}
 }
 
-// TestGetUsageOmitsEmptyDates pins that "unset" does not become an empty parameter - the contract
-// states plainly that empty query parameters are rejected.
-func TestGetUsageOmitsEmptyDates(t *testing.T) {
-	api := newRecordingAPI(t)
-	if _, err := api.client(t).GetUsage(context.Background(), UsageOptions{}); err != nil {
-		t.Fatalf("GetUsage: %v", err)
-	}
-	if got := api.seen(); len(got) != 1 || got[0] != "GET /usage" {
-		t.Errorf("requests = %v, want a bare GET /usage with no query at all", got)
-	}
-}
-
-func TestGetUsageDoesNotTreatABusinessFailureAsSuccess(t *testing.T) {
-	_, err := businessFailureAPI(t, 40001, "date range exceeds 92 days").
-		GetUsage(context.Background(), UsageOptions{From: "2020-01-01", To: "2026-01-01"})
-
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) {
-		t.Fatalf("HTTP 200 with a non-200 business code must be an *APIError, got %T: %v", err, err)
-	}
-	if apiErr.Code != 40001 {
-		t.Errorf("code = %d, want 40001", apiErr.Code)
-	}
-}
-
-func TestListTasks(t *testing.T) {
-	api := newRecordingAPI(t, `{"code":200,"msg":"success","request_id":"r","data":{
-		"items":[{"taskId":"task_1","model":"m","state":"succeeded","cost":"0.1200",
-			"settled":true,"createdAt":"2026-09-20T10:00:00Z",
-			"deadlineAt":"2026-09-20T10:30:00Z","completedAt":"2026-09-20T10:02:00Z"},
-			{"taskId":"task_2","model":"m","state":"running","cost":"0.1200",
-			"settled":false,"createdAt":"2026-09-20T11:00:00Z",
-			"deadlineAt":"2026-09-20T11:30:00Z"}],
-		"hasMore":true,"nextCursor":"cur_page2"}}`)
-
-	list, err := api.client(t).ListTasks(context.Background(), ListTasksOptions{
-		From: "2026-09-01", To: "2026-09-21", State: StateSucceeded, Model: "m", Limit: 50,
-	})
-	if err != nil {
-		t.Fatalf("ListTasks: %v", err)
-	}
-
-	want := "GET /jobs?from=2026-09-01&limit=50&model=m&state=succeeded&to=2026-09-21"
-	if got := api.seen(); len(got) != 1 || got[0] != want {
-		t.Errorf("requests = %v\n  want %s", got, want)
-	}
-	if len(list.Items) != 2 {
-		t.Fatalf("items = %+v", list.Items)
-	}
-	if !list.HasMore || list.NextCursor != "cur_page2" {
-		t.Errorf("hasMore = %v, nextCursor = %q", list.HasMore, list.NextCursor)
-	}
-	if !list.Items[0].Settled || list.Items[0].CompletedAt == nil {
-		t.Errorf("settled row = %+v", list.Items[0])
-	}
-	// An in-flight row has no completedAt. It must be nil rather than a zero time - the zero time
-	// is 0001-01-01, which prints like a task completed two millennia ago.
-	if list.Items[1].CompletedAt != nil {
-		t.Errorf("an in-flight row must have a nil CompletedAt, got %v", list.Items[1].CompletedAt)
-	}
-}
-
-// TestListTasksOmitsUnsetFilters pins that zero values do not become empty query parameters, and
-// that a zero Limit means "unset" rather than "give me none".
-func TestListTasksOmitsUnsetFilters(t *testing.T) {
-	api := newRecordingAPI(t)
-	if _, err := api.client(t).ListTasks(context.Background(), ListTasksOptions{}); err != nil {
-		t.Fatalf("ListTasks: %v", err)
-	}
-	if got := api.seen(); len(got) != 1 || got[0] != "GET /jobs" {
-		t.Errorf("requests = %v, want a bare GET /jobs", got)
-	}
-}
-
-// TestListTasksDoesNotCapTheLimitLocally pins that the ceiling is not enforced locally. The day the
-// server relaxes it to 200, this package must not reject a value that already works.
-func TestListTasksDoesNotCapTheLimitLocally(t *testing.T) {
-	api := newRecordingAPI(t)
-	if _, err := api.client(t).ListTasks(context.Background(), ListTasksOptions{Limit: 500}); err != nil {
-		t.Fatalf("ListTasks: %v", err)
-	}
-	if got := api.seen(); len(got) != 1 || got[0] != "GET /jobs?limit=500" {
-		t.Errorf("requests = %v; the limit must reach the server, which is the only "+
-			"place that knows the real bound", got)
-	}
-}
-
-func TestListTasksDoesNotTreatABusinessFailureAsSuccess(t *testing.T) {
-	_, err := businessFailureAPI(t, 40001, "unknown query parameter").
-		ListTasks(context.Background(), ListTasksOptions{Limit: 20})
-
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) {
-		t.Fatalf("HTTP 200 with a non-200 business code must be an *APIError, got %T: %v", err, err)
-	}
-	if apiErr.Code != 40001 {
-		t.Errorf("code = %d, want 40001", apiErr.Code)
-	}
-}
-
-// TestEachTaskRepeatsEveryFilterAndOnlyMovesTheCursor is the heart of the paging semantics: a
-// cursor only means anything to the query that issued it, so changing any filter mid-walk returns
-// pages that belong to neither query - and nothing reports it.
-func TestEachTaskRepeatsEveryFilterAndOnlyMovesTheCursor(t *testing.T) {
-	api := newRecordingAPI(t,
-		`{"code":200,"msg":"success","request_id":"r","data":{
-			"items":[{"taskId":"task_1","model":"m","state":"succeeded","cost":"0.1",
-				"settled":true,"createdAt":"2026-09-20T10:00:00Z","deadlineAt":"2026-09-20T10:30:00Z"}],
-			"hasMore":true,"nextCursor":"cur_2"}}`,
-		`{"code":200,"msg":"success","request_id":"r","data":{
-			"items":[{"taskId":"task_2","model":"m","state":"succeeded","cost":"0.1",
-				"settled":true,"createdAt":"2026-09-20T09:00:00Z","deadlineAt":"2026-09-20T09:30:00Z"}],
-			"hasMore":false}}`,
-	)
-
-	var walked []string
-	err := api.client(t).EachTask(context.Background(), ListTasksOptions{
-		From: "2026-09-01", To: "2026-09-21", State: StateSucceeded, Model: "m", Limit: 1,
-	}, func(item TaskListItem) bool {
-		walked = append(walked, item.TaskID)
-		return true
-	})
-	if err != nil {
-		t.Fatalf("EachTask: %v", err)
-	}
-
-	if strings.Join(walked, ",") != "task_1,task_2" {
-		t.Errorf("walked %v, want both pages in order", walked)
-	}
-	base := "from=2026-09-01&limit=1&model=m&state=succeeded&to=2026-09-21"
-	want := []string{
-		"GET /jobs?" + base,
-		"GET /jobs?cursor=cur_2&" + base,
-	}
-	got := api.seen()
-	if len(got) != len(want) {
-		t.Fatalf("requests = %v, want %v", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("request #%d = %s\n  want %s", i+1, got[i], want[i])
+func TestUploadFileInfersCommonTypesAndRefusesGuessesItShouldNotMake(t *testing.T) {
+	for name, want := range map[string]string{
+		"photo.JPG": "image/jpeg", "clip.mp4": "video/mp4", "brief.pdf": "application/pdf", "notes.md": "text/markdown",
+	} {
+		api := newUploadAPI(t, false)
+		if _, err := api.client(t).UploadFile(context.Background(), writeTemp(t, name, "data"), ""); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if api.contentType != want {
+			t.Errorf("%s: content type %q, want %q", name, api.contentType, want)
 		}
 	}
-}
 
-// TestEachTaskStopsWhenTheCallerSaysSo proves that an early exit does not keep paging - every page
-// is a real API call.
-func TestEachTaskStopsWhenTheCallerSaysSo(t *testing.T) {
-	api := newRecordingAPI(t, `{"code":200,"msg":"success","request_id":"r","data":{
-		"items":[{"taskId":"task_1","model":"m","state":"queued","cost":"0.1",
-			"settled":false,"createdAt":"2026-09-20T10:00:00Z","deadlineAt":"2026-09-20T10:30:00Z"},
-			{"taskId":"task_2","model":"m","state":"queued","cost":"0.1",
-			"settled":false,"createdAt":"2026-09-20T10:00:00Z","deadlineAt":"2026-09-20T10:30:00Z"}],
-		"hasMore":true,"nextCursor":"cur_2"}}`)
-
-	var seen int
-	if err := api.client(t).EachTask(context.Background(), ListTasksOptions{},
-		func(TaskListItem) bool { seen++; return false }); err != nil {
-		t.Fatalf("EachTask: %v", err)
-	}
-	if seen != 1 {
-		t.Errorf("fn ran %d times after returning false once", seen)
-	}
-	if got := api.seen(); len(got) != 1 {
-		t.Errorf("EachTask kept paging after the caller stopped: %v", got)
-	}
-}
-
-// TestEachTaskStopsOnAMissingCursor pins the || condition: when hasMore says there is more but
-// nextCursor is empty, paging must stop. Trusting hasMore alone would page forever - calling the
-// API endlessly, which looks like a hang.
-func TestEachTaskStopsOnAMissingCursor(t *testing.T) {
-	api := newRecordingAPI(t, `{"code":200,"msg":"success","request_id":"r","data":{
-		"items":[],"hasMore":true}}`)
-
-	if err := api.client(t).EachTask(context.Background(), ListTasksOptions{},
-		func(TaskListItem) bool { return true }); err != nil {
-		t.Fatalf("EachTask: %v", err)
-	}
-	if got := api.seen(); len(got) != 1 {
-		t.Errorf("hasMore without a cursor must end the walk, made %d requests", len(got))
-	}
-}
-
-func TestEachTaskReportsAFailedPage(t *testing.T) {
-	err := businessFailureAPI(t, 50301, "no usable deployment").
-		EachTask(context.Background(), ListTasksOptions{}, func(TaskListItem) bool { return true })
-
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) {
-		t.Fatalf("a failed page must surface as *APIError, got %T: %v", err, err)
-	}
-}
-
-// -- X-SparkRay-Retention ------------------------------------------------------
-
-// TestRetentionHeaderIsSentVerbatim pins that the retention is sent verbatim, with no local ceiling.
-// Only the server knows the platform limit, and copying it here buries a constant that will expire:
-// once the server relaxes it, this package would reject a value the user could have used. Anything
-// over the limit is clamped server-side, and the effective value is read back from Task.Retention.
-func TestRetentionHeaderIsSentVerbatim(t *testing.T) {
-	for _, seconds := range []int{0, 3600, 999999999} {
-		var seen string
-		client, err := New(Options{
-			APIKey:  "sk-test",
-			BaseURL: "https://api.example.invalid/api/v1",
-			HTTPClient: doerFunc(func(req *http.Request) (*http.Response, error) {
-				seen = req.Header.Get("X-SparkRay-Retention")
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       bodyOf(`{"code":200,"msg":"ok","request_id":"r","data":{"taskId":"t","state":"queued"}}`),
-					Request:    req,
-				}, nil
-			}),
-		})
-		if err != nil {
-			t.Fatalf("build a client: %v", err)
-		}
-
-		retention := seconds
-		_, err = client.CreateTask(context.Background(), CreateTaskInput{
-			Model: "m", Input: map[string]any{"prompt": "p"},
-		}, "sparkray-deadbeef", CreateTaskOptions{RetentionSeconds: &retention})
-		if err != nil {
-			t.Fatalf("CreateTask with retention %d: %v", seconds, err)
-		}
-		if want := strconv.Itoa(seconds); seen != want {
-			t.Errorf("X-SparkRay-Retention = %q, want %q", seen, want)
-		}
-	}
-}
-
-// TestRetentionHeaderIsAbsentWhenUnset pins that 0 is a meaningful value, so "unset" has to be
-// expressed as nil - empty options must not quietly declare "destroy the output immediately".
-func TestRetentionHeaderIsAbsentWhenUnset(t *testing.T) {
-	sent := true
-	client, err := New(Options{
-		APIKey:  "sk-test",
-		BaseURL: "https://api.example.invalid/api/v1",
-		HTTPClient: doerFunc(func(req *http.Request) (*http.Response, error) {
-			_, sent = req.Header["X-SparkRay-Retention"]
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{"application/json"}},
-				Body:       bodyOf(`{"code":200,"msg":"ok","request_id":"r","data":{"taskId":"t","state":"queued"}}`),
-				Request:    req,
-			}, nil
-		}),
-	})
-	if err != nil {
-		t.Fatalf("build a client: %v", err)
-	}
-
-	if _, err := client.CreateTask(context.Background(), CreateTaskInput{
-		Model: "m", Input: map[string]any{"prompt": "p"},
-	}, "sparkray-deadbeef", CreateTaskOptions{}); err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
-	if sent {
-		t.Error("an empty CreateTaskOptions sent X-SparkRay-Retention; 0 seconds means " +
-			"'delete the outputs the moment the task ends', which is not a default")
-	}
-}
-
-func TestNegativeRetentionIsRejectedLocally(t *testing.T) {
-	client, err := New(Options{APIKey: "sk-test", BaseURL: "https://api.example.invalid/api/v1"})
-	if err != nil {
-		t.Fatalf("build a client: %v", err)
-	}
-	negative := -1
-	_, err = client.CreateTask(context.Background(), CreateTaskInput{
-		Model: "m", Input: map[string]any{"prompt": "p"},
-	}, "sparkray-deadbeef", CreateTaskOptions{RetentionSeconds: &negative})
-	if err == nil {
-		t.Fatal("a negative retention must be refused before it reaches the network")
-	}
-}
-
-// -- the wait parameter on createTask ---------------------------------------
-
-// waitAPI stands up a fake createTask: it records the query it received, holds the connection for
-// hold, then answers according to status with either a 200 task record or a 202 acceptance receipt.
-func waitAPI(t *testing.T, status int, hold time.Duration) (*httptest.Server, *[]string) {
-	t.Helper()
-	var mu sync.Mutex
-	queries := []string{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		queries = append(queries, r.URL.RequestURI())
-		mu.Unlock()
-		if hold > 0 {
-			time.Sleep(hold)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		if status == http.StatusOK {
-			// A 200 body is a complete task record, the same shape recordInfo returns.
-			_, _ = w.Write([]byte(`{"code":200,"msg":"success","request_id":"r","data":{
-				"taskId":"task_1","model":"m","state":"succeeded","cost":"0.1200","settled":true,
-				"createdAt":"2026-09-20T10:00:00Z","completedAt":"2026-09-20T10:00:05Z",
-				"output":{"assets":[{"key":"a","url":"https://cdn.example/a.mp4"}]}}}`))
-			return
-		}
-		// A 202 body is an acceptance receipt with a quite different shape: it has estimatedCost
-		// and no cost.
-		_, _ = w.Write([]byte(`{"code":200,"msg":"success","request_id":"r","data":{
-			"taskId":"task_1","state":"queued","estimatedCost":"0.1200",
-			"deadlineAt":"2026-09-20T10:30:00Z"}}`))
-	}))
-	t.Cleanup(server.Close)
-	return server, &queries
-}
-
-func waitClient(t *testing.T, server *httptest.Server, requestTimeout time.Duration, maxRetries int) *Client {
-	t.Helper()
-	client, err := New(Options{
-		APIKey: "sk-test", BaseURL: server.URL,
-		RequestTimeout: requestTimeout, MaxRetries: maxRetries,
-	})
-	if err != nil {
-		t.Fatalf("build a client: %v", err)
-	}
-	return client
-}
-
-func createWith(t *testing.T, client *Client, opts CreateTaskOptions) (*CreateTaskResult, error) {
-	t.Helper()
-	return client.CreateTask(context.Background(), CreateTaskInput{
-		Model: "m", Input: map[string]any{"prompt": "p"},
-	}, "sparkray-deadbeef", opts)
-}
-
-// TestWaitSecondsIsSentVerbatim pins that the value goes out verbatim, with no local clamping. The
-// server clamps anything over the limit to 60 and ignores non-positive integers rather than
-// rejecting them - the contract's reasoning being that a typo in an optimisation parameter should
-// not fail a generation that would otherwise have succeeded. Clamping again in the client would
-// revoke that leniency.
-func TestWaitSecondsIsSentVerbatim(t *testing.T) {
-	for _, seconds := range []int{0, 5, 60, 3600} {
-		server, queries := waitAPI(t, http.StatusAccepted, 0)
-		wait := seconds
-		if _, err := createWith(t, waitClient(t, server, time.Second, DefaultMaxRetries),
-			CreateTaskOptions{WaitSeconds: &wait}); err != nil {
-			t.Fatalf("CreateTask with wait=%d: %v", seconds, err)
-		}
-		want := "/jobs/createTask?wait=" + strconv.Itoa(seconds)
-		if got := *queries; len(got) != 1 || got[0] != want {
-			t.Errorf("wait=%d produced %v, want %s", seconds, got, want)
-		}
-	}
-}
-
-// TestWaitSecondsIsAbsentWhenUnset pins that leaving it unset omits the parameter entirely - the
-// same reasoning as /jobs and /usage: the contract rejects empty query parameters, so "unset" has
-// to be expressed as "no such parameter".
-func TestWaitSecondsIsAbsentWhenUnset(t *testing.T) {
-	server, queries := waitAPI(t, http.StatusAccepted, 0)
-	if _, err := createWith(t, waitClient(t, server, time.Second, DefaultMaxRetries), CreateTaskOptions{}); err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
-	if got := *queries; len(got) != 1 || got[0] != "/jobs/createTask" {
-		t.Errorf("requests = %v, want a bare /jobs/createTask with no query at all", got)
-	}
-}
-
-func TestNegativeWaitSecondsIsRejectedLocally(t *testing.T) {
-	server, queries := waitAPI(t, http.StatusAccepted, 0)
-	negative := -1
-	if _, err := createWith(t, waitClient(t, server, time.Second, DefaultMaxRetries),
-		CreateTaskOptions{WaitSeconds: &negative}); err == nil {
-		t.Fatal("a negative wait must be refused before it reaches the network")
-	}
-	if got := *queries; len(got) != 0 {
-		t.Errorf("the request went out anyway: %v", got)
-	}
-}
-
-// TestWaitReturnsTheTerminalRecordOn200 covers the path wait pays for.
-func TestWaitReturnsTheTerminalRecordOn200(t *testing.T) {
-	server, _ := waitAPI(t, http.StatusOK, 0)
-	wait := 30
-	result, err := createWith(t, waitClient(t, server, time.Second, DefaultMaxRetries),
-		CreateTaskOptions{WaitSeconds: &wait})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
-
-	if result.Task == nil {
-		t.Fatal("a 200 means the task reached a terminal state; Task must carry the record")
-	}
-	if result.Task.State != StateSucceeded || result.Task.Cost != "0.1200" || !result.Task.Settled {
-		t.Errorf("task = %+v", result.Task)
-	}
-	if assets := result.Task.ReadyAssets(); len(assets) != 1 {
-		t.Errorf("the terminal record lost its assets: %+v", assets)
-	}
-	// The acceptance-receipt fields must be decoded from the same record too, not half filled in.
-	if result.TaskID != "task_1" || result.State != StateSucceeded {
-		t.Errorf("result = %+v", result)
-	}
-	if result.InFlight() {
-		t.Error("InFlight() is true on a terminal result")
-	}
-	// estimatedCost does not exist in a task record at all (there it is called cost), so it is
-	// necessarily empty. What this pins is that the emptiness is the contract rather than a bug -
-	// the real number is on Task.Cost, as documented, and nobody should conclude the quote was
-	// lost.
-	if result.EstimatedCost != "" {
-		t.Errorf("EstimatedCost = %q; a finished task reports a real cost, not an estimate",
-			result.EstimatedCost)
-	}
-}
-
-// TestWaitFallsBackToAcceptanceOn202 covers the easiest thing to get wrong: passing wait does not
-// guarantee a terminal record. Once the budget is spent it falls back to an ordinary 202 acceptance
-// receipt, with the task still running.
-func TestWaitFallsBackToAcceptanceOn202(t *testing.T) {
-	server, _ := waitAPI(t, http.StatusAccepted, 0)
-	wait := 1
-	result, err := createWith(t, waitClient(t, server, time.Second, DefaultMaxRetries),
-		CreateTaskOptions{WaitSeconds: &wait})
-	if err != nil {
-		t.Fatalf("a wait that runs out is the ordinary outcome, not an error: %v", err)
-	}
-
-	if result.Task != nil {
-		t.Fatal("a 202 means the wait ran out; Task must stay nil so the caller cannot " +
-			"mistake an in-flight task for a finished one")
-	}
-	if result.TaskID != "task_1" || result.State != StateQueued {
-		t.Errorf("result = %+v", result)
-	}
-	if result.EstimatedCost != "0.1200" {
-		t.Errorf("EstimatedCost = %q, want the held estimate on the 202 path", result.EstimatedCost)
-	}
-	if !result.InFlight() {
-		t.Error("InFlight() is false on a queued result")
-	}
-}
-
-// TestWaitLiftsThisRequestsOwnDeadline is the precondition for the parameter being usable at all.
-//
-// Without it, any wait longer than RequestTimeout (30 seconds by default, against a server limit of
-// 60) is bound to time out in our own hands, and then be retried three more times because the call
-// is replayable. Measured with compressed timings, it degrades into 4 requests over 3.9 seconds
-// ending in "context deadline exceeded" - a phrase that points at the network when the truth is
-// that this client hung up on a response that was on its way.
-func TestWaitLiftsThisRequestsOwnDeadline(t *testing.T) {
-	// The server holds for 200ms while an ordinary request budget is only 50ms - without the lift
-	// it is bound to time out on our side.
-	server, queries := waitAPI(t, http.StatusOK, 200*time.Millisecond)
-	wait := 1
-	result, err := createWith(t, waitClient(t, server, 50*time.Millisecond, DefaultMaxRetries),
-		CreateTaskOptions{WaitSeconds: &wait})
-	if err != nil {
-		t.Fatalf("the wait budget did not lift this request's deadline: %v", err)
-	}
-	if result.Task == nil {
-		t.Fatal("the held-open response did not arrive")
-	}
-	if got := *queries; len(got) != 1 {
-		t.Errorf("the request was retried %d times; a deliberate hold is not a fault", len(got))
-	}
-}
-
-// TestWaitDoesNotChangeTheOrdinaryRequestDeadline is the converse: the lift applies to that one
-// call and must not widen the caller's RequestTimeout globally.
-func TestWaitDoesNotChangeTheOrdinaryRequestDeadline(t *testing.T) {
-	server, _ := waitAPI(t, http.StatusAccepted, 200*time.Millisecond)
-	client := waitClient(t, server, 50*time.Millisecond, -1)
-
-	wait := 1
-	if _, err := createWith(t, client, CreateTaskOptions{WaitSeconds: &wait}); err != nil {
-		t.Fatalf("the waiting call should still succeed: %v", err)
-	}
-	// A call without wait on the same client still times out at 50ms.
-	if _, err := createWith(t, client, CreateTaskOptions{}); err == nil {
-		t.Error("a call without WaitSeconds kept the lifted deadline; the override must " +
-			"be scoped to the one request that asked for it")
-	}
-}
-
-// TestWaitKeepsTaskNilWhenA200CarriesAnInFlightRecord holds Task to its promise.
-//
-// The contract says a 200 is necessarily terminal, so this path should be unreachable. It exists
-// because Task means "a complete terminal record" to the outside world, and callers use exactly
-// that to decide whether to keep polling: attaching a queued record would hand over an in-flight
-// task as a finished one. Leaving it nil merely costs one extra poll.
-func TestWaitKeepsTaskNilWhenA200CarriesAnInFlightRecord(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"code":200,"msg":"success","request_id":"r","data":{
-			"taskId":"task_1","model":"m","state":"running","cost":"0.1200",
-			"createdAt":"2026-09-20T10:00:00Z"}}`))
-	}))
-	t.Cleanup(server.Close)
-
-	wait := 30
-	result, err := createWith(t, waitClient(t, server, time.Second, DefaultMaxRetries),
-		CreateTaskOptions{WaitSeconds: &wait})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
-	if result.Task != nil {
-		t.Errorf("a still-running record was published as a terminal one: %+v", result.Task)
-	}
-	if !result.InFlight() {
-		t.Error("InFlight() must still report the task as running")
-	}
-}
-
-// -- Contract additions of 2026-10: documents, transcripts, layers ----------
-
-// TestTaskRecordDecodesTranscriptAndLayers pins the two result shapes that arrived with
-// speech-to-text and layer decomposition. Without typed fields they decode into nothing at all -
-// encoding/json drops unknown keys without a word - so the caller sees an empty transcript and a
-// pile of PNGs with no way to put them back together.
-func TestTaskRecordDecodesTranscriptAndLayers(t *testing.T) {
-	api := newRecordingAPI(t,
-		`{"code":200,"msg":"success","request_id":"r","data":{
-			"taskId":"task_stt","model":"m","state":"succeeded","cost":"0.0100","settled":true,
-			"createdAt":"2026-10-05T10:00:00Z",
-			"output":{"text":"left\nright","transcript":{
-				"text":"left right","language":"en","languageCode":"eng",
-				"languageProbability":0.98,"durationSeconds":4.2,
-				"words":[{"text":"left","start":0.1,"end":0.4,"type":"word","speakerId":"speaker_0"}],
-				"channels":[{"index":0,"text":"left","words":[{"text":"left","start":0.1,"end":0.4}]},
-					{"index":1,"text":"right"}]}}}}`,
-		`{"code":200,"msg":"success","request_id":"r","data":{
-			"taskId":"task_layers","model":"m","state":"succeeded","cost":"0.0300","settled":true,
-			"createdAt":"2026-10-05T10:00:00Z",
-			"output":{"assets":[
-				{"key":"base","url":"https://cdn.example/base.png","mime":"image/png","layer":{"zIndex":0}},
-				{"key":"l1","url":"https://cdn.example/l1.png","mime":"image/png",
-					"layer":{"zIndex":2,"name":"hat","boundingBox":[10,20,110,220]}}]}}}`,
-		`{"code":200,"msg":"success","request_id":"r","data":{
-			"taskId":"task_plain","model":"m","state":"succeeded","cost":"0.0100","settled":true,
-			"createdAt":"2026-10-05T10:00:00Z",
-			"output":{"assets":[{"key":"a","url":"https://cdn.example/a.mp3","mime":"audio/mpeg",
-				"durationSeconds":3.5}]}}}`)
+	// ".key" is how PEM private keys are usually named; it is never guessed.
+	api := newUploadAPI(t, false)
 	client := api.client(t)
-
-	stt, err := client.GetTask(context.Background(), "task_stt")
-	if err != nil {
-		t.Fatalf("GetTask: %v", err)
+	key := writeTemp(t, "server.key", "-----BEGIN PRIVATE KEY-----\nnot real\n")
+	if _, err := client.UploadFile(context.Background(), key, ""); err == nil || !strings.Contains(err.Error(), "cannot infer") {
+		t.Errorf("a .key file was uploaded on a guess: %v", err)
 	}
-	transcript := stt.Output.Transcript
-	if transcript == nil {
-		t.Fatal("the structured transcript was dropped")
+	if _, err := client.UploadFile(context.Background(), writeTemp(t, "empty.png", ""), ""); err == nil {
+		t.Error("an empty file was uploaded")
 	}
-	if transcript.Text != "left right" || transcript.LanguageCode != "eng" || transcript.DurationSeconds != 4.2 {
-		t.Errorf("transcript = %+v", transcript)
+	if _, err := client.UploadFile(context.Background(), t.TempDir(), "image/png"); err == nil {
+		t.Error("a directory was uploaded")
 	}
-	if transcript.LanguageProbability == nil || *transcript.LanguageProbability != 0.98 {
-		t.Errorf("languageProbability = %v, want 0.98", transcript.LanguageProbability)
+	if _, err := client.UploadFile(context.Background(), "/does/not/exist.png", ""); err == nil {
+		t.Error("a missing file was uploaded")
 	}
-	if len(transcript.Words) != 1 || transcript.Words[0].SpeakerID != "speaker_0" || transcript.Words[0].End != 0.4 {
-		t.Errorf("words = %+v", transcript.Words)
+	if _, err := client.Upload(context.Background(), nil, "image/png"); err == nil {
+		t.Error("empty bytes were uploaded")
 	}
-	if len(transcript.Channels) != 2 || transcript.Channels[1].Index != 1 || len(transcript.Channels[0].Words) != 1 {
-		t.Errorf("channels = %+v", transcript.Channels)
+	if _, err := client.CreateUploadURL(context.Background(), "", 5); err == nil {
+		t.Error("an empty content type was sent")
 	}
-	// The plain text stays where it always was; the structured result is an addition, not a move.
-	if stt.Output.Text != "left\nright" {
-		t.Errorf("text = %q", stt.Output.Text)
+	if _, err := client.CreateUploadURL(context.Background(), "image/png", 0); err == nil {
+		t.Error("a zero size was sent")
 	}
-
-	layers, err := client.GetTask(context.Background(), "task_layers")
-	if err != nil {
-		t.Fatalf("GetTask: %v", err)
-	}
-	assets := layers.Output.Assets
-	if len(assets) != 2 {
-		t.Fatalf("assets = %+v", assets)
-	}
-	// The base image has zIndex 0. It must still decode to a non-nil Layer: nil is how a caller
-	// tells "not a decomposition result" apart from "the bottom of the stack".
-	if assets[0].Layer == nil || assets[0].Layer.ZIndex != 0 || assets[0].Layer.BoundingBox != nil {
-		t.Errorf("base layer = %+v", assets[0].Layer)
-	}
-	if got := assets[1].Layer; got == nil || got.ZIndex != 2 || got.Name != "hat" ||
-		len(got.BoundingBox) != 4 || got.BoundingBox[3] != 220 {
-		t.Errorf("layer = %+v", got)
+	if len(api.routes) != 0 {
+		t.Errorf("requests reached the API: %v", api.routes)
 	}
 
-	// The counter-case: an ordinary output carries neither, so neither may appear out of nowhere.
-	plain, err := client.GetTask(context.Background(), "task_plain")
-	if err != nil {
-		t.Fatalf("GetTask: %v", err)
-	}
-	if plain.Output.Transcript != nil || plain.Output.Assets[0].Layer != nil {
-		t.Errorf("an ordinary audio result grew a transcript or a layer: %+v", plain.Output)
+	// The server takes any content type; an explicit one is sent as given.
+	explicit := newUploadAPI(t, false)
+	if _, err := explicit.client(t).UploadFile(context.Background(), key, "application/x-pem-file"); err != nil || explicit.contentType != "application/x-pem-file" {
+		t.Errorf("explicit type: %q, %v", explicit.contentType, err)
 	}
 }
 
-// TestListTasksCarriesTheRequestID pins the field that ties a synchronous text call - made with
-// an OpenAI, Anthropic or Gemini client, not with this package - back to the task that holds its
-// charge.
-func TestListTasksCarriesTheRequestID(t *testing.T) {
-	api := newRecordingAPI(t, `{"code":200,"msg":"success","request_id":"r","data":{
-		"items":[{"taskId":"job_1","requestId":"req_abc","model":"m","state":"succeeded",
-			"cost":"0.0010","settled":true,"createdAt":"2026-10-05T10:00:00Z",
-			"deadlineAt":"2026-10-05T10:05:00Z"},
-			{"taskId":"job_2","model":"m","state":"succeeded","cost":"0.0010","settled":true,
-			"createdAt":"2026-10-05T10:00:00Z","deadlineAt":"2026-10-05T10:05:00Z"}],
-		"hasMore":false}}`)
-
-	list, err := api.client(t).ListTasks(context.Background(), ListTasksOptions{})
-	if err != nil {
-		t.Fatalf("ListTasks: %v", err)
+func TestImportFileSendsTheURLAndOptionalTokenAndIsNotRetried(t *testing.T) {
+	api := newScriptedAPI(t, okData(`{"fileId":"fil_7","status":"ready","bytes":10,"contentType":"application/octet-stream",
+		"sha256":"aa","uri":"sparkray://f/fil_7","expiresAt":"2030-01-01T00:00:00Z"}`), failed(502, 503, "", nil))
+	client := api.client(t)
+	file, err := client.ImportFile(context.Background(), "https://huggingface.co/org/repo/resolve/main/w.safetensors", "hf_test_0000")
+	if err != nil || file.URI != "sparkray://f/fil_7" {
+		t.Fatalf("ImportFile: %+v, %v", file, err)
 	}
-	if len(list.Items) != 2 || list.Items[0].RequestID != "req_abc" || list.Items[1].RequestID != "" {
-		t.Errorf("items = %+v", list.Items)
+	if body := api.requests()[0].json(t); body["token"] != "hf_test_0000" || api.requests()[0].path() != "/api/v1/files/import" {
+		t.Errorf("request = %v", body)
+	}
+	if _, err := client.ImportFile(context.Background(), "https://example.com/w.safetensors", ""); err == nil {
+		t.Fatal("the 502 was not returned")
+	}
+	if len(api.requests()) != 2 || strings.Contains(api.requests()[1].body, "token") {
+		t.Errorf("requests = %v", api.requests())
 	}
 }
 
-// TestGetModelReadsTheToolkit pins the grouping field that the studio tools are listed under.
-func TestGetModelReadsTheToolkit(t *testing.T) {
-	api := newRecordingAPI(t, `{"code":200,"msg":"success","request_id":"r","data":{
-		"model":"sparkray/background-remover-v1/edit","family":"background-remover/v1",
-		"modality":"image","tasks":["image-edit"],"toolkit":"studio-tools",
-		"pricing":[{"variant":"","unit":"per_image","price":"0.0100","currency":"USD"}]}}`)
-
-	model, err := api.client(t).GetModel(context.Background(), "sparkray/background-remover-v1/edit")
-	if err != nil {
-		t.Fatalf("GetModel: %v", err)
+func TestCreateDownloadURL(t *testing.T) {
+	api := newScriptedAPI(t,
+		okData(`{"key":"out_0","url":"https://media.example/out_0.png?sig=x","expiresAt":"2030-01-01T00:00:00Z"}`),
+		failed(410, 410, `{"reason":"ASSET_UNAVAILABLE"}`, nil),
+	)
+	client := api.client(t)
+	ticket, err := client.CreateDownloadURL(context.Background(), "sr_1", "out_0")
+	if err != nil || ticket.Key != "out_0" {
+		t.Fatalf("CreateDownloadURL: %+v, %v", ticket, err)
 	}
-	if model.Toolkit != "studio-tools" || len(model.Tasks) != 1 || model.Tasks[0] != "image-edit" {
-		t.Errorf("model = %+v", model)
+	if fmt.Sprint(api.requests()[0].json(t)) != "map[key:out_0 taskId:sr_1]" {
+		t.Errorf("body = %s", api.requests()[0].body)
 	}
-}
-
-// uploadIntakeAPI answers the first upload-url call with a business failure, after recording its
-// body. That is enough to see which content type the client asked for without a storage server.
-func uploadIntakeAPI(t *testing.T) (*Client, func() []string) {
-	t.Helper()
-	var mu sync.Mutex
-	var bodies []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		bodies = append(bodies, r.Method+" "+r.URL.Path+" "+string(raw))
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"code":400,"msg":"stop here","request_id":"r","data":null}`))
-	}))
-	t.Cleanup(server.Close)
-	client, err := New(Options{APIKey: "sk-test", BaseURL: server.URL, MaxRetries: -1})
-	if err != nil {
-		t.Fatalf("build a client: %v", err)
+	_, err = client.CreateDownloadURL(context.Background(), "sr_1", "")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Status != 410 || apiErr.Reason != ReasonAssetUnavailable {
+		t.Fatalf("err = %v", err)
 	}
-	return client, func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]string(nil), bodies...)
+	if strings.Contains(api.requests()[1].body, "key") {
+		t.Errorf("an empty key was sent: %s", api.requests()[1].body)
 	}
 }
 
-// TestUploadFileInfersDocumentTypes pins that reference documents get past the local type check.
-// Before the contract added them, a PDF headed for a reference-file model was refused here, by
-// this package, with an error that read as though the platform did not take documents at all.
-func TestUploadFileInfersDocumentTypes(t *testing.T) {
-	cases := map[string]string{
-		"brief.PDF":  "application/pdf",
-		"deck.pptx":  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-		"notes.md":   "text/markdown",
-		"sheet.xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-	}
-	for name, want := range cases {
-		t.Run(name, func(t *testing.T) {
-			client, seen := uploadIntakeAPI(t)
-			path := filepath.Join(t.TempDir(), name)
-			if err := os.WriteFile(path, []byte("document bytes"), 0o600); err != nil {
-				t.Fatalf("write %s: %v", path, err)
-			}
-
-			_, err := client.UploadFile(context.Background(), path, "")
-			var apiErr *APIError
-			if !errors.As(err, &apiErr) || apiErr.Code != 400 {
-				t.Fatalf("expected the fake API's own rejection, got %v", err)
-			}
-			got := seen()
-			if len(got) != 1 || !strings.HasPrefix(got[0], "POST /common/upload-url ") ||
-				!strings.Contains(got[0], `"contentType":"`+want+`"`) {
-				t.Errorf("requests = %v, want one upload-url call for %s", got, want)
-			}
-		})
-	}
-}
-
-// TestUploadFileDoesNotGuessKeynoteFromDotKey pins the one extension left out of inference.
-// ".key" is how PEM private keys are usually named; guessing Keynote from it would stream a key
-// into object storage, and the server can only refuse the bytes after they have arrived.
-func TestUploadFileDoesNotGuessKeynoteFromDotKey(t *testing.T) {
-	client, seen := uploadIntakeAPI(t)
-	path := filepath.Join(t.TempDir(), "server.key")
-	if err := os.WriteFile(path, []byte("-----BEGIN PRIVATE KEY-----\nnot real\n"), 0o600); err != nil {
-		t.Fatalf("write %s: %v", path, err)
-	}
-
-	if _, err := client.UploadFile(context.Background(), path, ""); err == nil ||
-		!strings.Contains(err.Error(), "cannot infer a content type") {
-		t.Errorf("a .key file must not be uploaded on a guess, got %v", err)
-	}
-	if got := seen(); len(got) != 0 {
-		t.Errorf("a .key file reached the API without an explicit content type: %v", got)
-	}
-
-	// The counter-case: Keynote itself is accepted once the caller says so, so the exclusion is
-	// about guessing, not about the format.
-	if _, err := client.UploadFile(context.Background(), path, "application/vnd.apple.keynote"); err == nil {
-		t.Fatal("expected the fake API's own rejection")
-	}
-	if got := seen(); len(got) != 1 || !strings.Contains(got[0], `"contentType":"application/vnd.apple.keynote"`) {
-		t.Errorf("an explicit Keynote upload did not reach the API: %v", got)
+func TestNewIdempotencyKeyIsAUUIDv4(t *testing.T) {
+	a, err := NewIdempotencyKey()
+	b, _ := NewIdempotencyKey()
+	if err != nil || !uuidV4.MatchString(a) || a == b {
+		t.Errorf("keys %q %q, err %v", a, b, err)
 	}
 }
