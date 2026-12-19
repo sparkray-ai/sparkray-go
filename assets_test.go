@@ -275,3 +275,40 @@ func TestTheDefaultNameIsCutToEightyCharacters(t *testing.T) {
 		t.Errorf("name = %q", name)
 	}
 }
+
+func TestLibraryV2(t *testing.T) {
+	api := newScriptedAPI(t, okData(`{"tier":{"name":"Starter"},"usage":{"bytes":17}}`), okData(`{"items":[{"id":"ent_1"}],"nextCursor":"b"}`), okData(`{"assets":[{"uri":"sparkray://a/ast_1"}]}`))
+	client := api.client(t)
+	ctx := context.Background()
+	usage, err := client.GetAssetsUsage(ctx)
+	if err != nil || usage.Tier.Name != "Starter" || usage.Usage.Bytes != 17 {
+		t.Fatalf("usage: %v %v", usage, err)
+	}
+	page, err := client.ListAssetEntities(ctx, ListAssetEntitiesOptions{Kind: "character", Cursor: "a+b", Limit: 2})
+	if err != nil || page.NextCursor != "b" || page.Items[0].ID != "ent_1" {
+		t.Fatalf("list: %v %v", page, err)
+	}
+	entity, err := client.GetAssetEntity(ctx, "a/b")
+	if err != nil || entity.Assets[0].URI != "sparkray://a/ast_1" {
+		t.Fatalf("entity: %v %v", entity, err)
+	}
+	calls := api.requests()
+	if calls[0].uri != "/api/v1/assets/usage" || calls[1].uri != "/api/v1/assets/entities?cursor=a%2Bb&kind=character&limit=2" || calls[2].uri != "/api/v1/assets/entities/a%2Fb" {
+		t.Errorf("calls: %v", calls)
+	}
+	if _, err := client.GetAssetEntity(ctx, " "); err == nil {
+		t.Error("empty ID accepted")
+	}
+}
+
+func TestEnhancePrompt(t *testing.T) {
+	api := newScriptedAPI(t, okData(`{"prompt":"sunset","costUsd":"0.001","settled":true}`))
+	result, err := api.client(t).EnhancePrompt(context.Background(), EnhancePromptInput{Prompt: "sun", TaskType: "text-to-image", Approach: "expand", Look: "anime", IdempotencyKey: "key1"})
+	if err != nil || result.CostUSD != "0.001" || !result.Settled {
+		t.Fatalf("result: %v %v", result, err)
+	}
+	call := api.only(t)
+	if call.header.Get("Idempotency-Key") != "key1" || call.uri != "/api/v1/prompts/enhance" || fmt.Sprint(call.json(t)) != "map[approach:expand look:anime prompt:sun task:text-to-image]" {
+		t.Errorf("request: %v", call)
+	}
+}

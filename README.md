@@ -238,6 +238,13 @@ tolerance as the last argument). Treat a webhook as a hint: answer fast, dedupe,
 
 ## More
 
+Use `GetAssetsUsage(ctx)` for quota and
+`ListAssetEntities(ctx, sparkray.ListAssetEntitiesOptions{Kind: "character"})` for Cast.
+Pass `NextCursor` back as `Cursor`. Read ordered reference URIs with `GetAssetEntity(ctx, id)`.
+For a paid rewrite call `EnhancePrompt(ctx, sparkray.EnhancePromptInput{Prompt: prompt, TaskType: "text-to-image"})`.
+Before rewriting, check `GET /console/v1/catalog/prompt-enhance` and approve the current
+`maxCostUsd` reservation. Generation is a separate paid request.
+
 **Streaming text.** `Stream` runs a text model and reads chat-completion chunks; an error event or an
 end without `[DONE]` becomes a `*StreamError` carrying the partial text and the task ID.
 

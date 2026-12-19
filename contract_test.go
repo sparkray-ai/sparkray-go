@@ -138,6 +138,9 @@ var routeTemplates = []struct {
 	{regexp.MustCompile(`^/v1/tasks/[^/]+$`), "/v1/tasks/{taskId}"},
 	{regexp.MustCompile(`^/api/v1/models/.+$`), "/api/v1/models/{model}"},
 	{regexp.MustCompile(`^/api/v1/files/[^/]+/commit$`), "/api/v1/files/{fileId}/commit"},
+	{regexp.MustCompile(`^/api/v1/assets/entities/[^/]+$`), "/api/v1/assets/entities/{id}"},
+	{regexp.MustCompile(`^/api/v1/assets/entities$`), "/api/v1/assets/entities"},
+	{regexp.MustCompile(`^/api/v1/assets/usage$`), "/api/v1/assets/usage"},
 	{regexp.MustCompile(`^/api/v1/assets/[^/]+$`), "/api/v1/assets/{assetId}"},
 }
 
@@ -256,6 +259,15 @@ func TestEveryCallTargetsARouteInTheContract(t *testing.T) {
 	_, err = client.DeleteAsset(ctx, "ast_x")
 	must("DeleteAsset", err)
 
+	_, err = client.GetAssetsUsage(ctx)
+	must("GetAssetsUsage", err)
+	_, err = client.ListAssetEntities(ctx, ListAssetEntitiesOptions{})
+	must("ListAssetEntities", err)
+	_, err = client.GetAssetEntity(ctx, "ent_1")
+	must("GetAssetEntity", err)
+	_, err = client.EnhancePrompt(ctx, EnhancePromptInput{Prompt: "sun"})
+	must("EnhancePrompt", err)
+
 	seen := map[string]bool{}
 	for _, call := range calls {
 		method, path, _ := strings.Cut(call, " ")
@@ -268,10 +280,10 @@ func TestEveryCallTargetsARouteInTheContract(t *testing.T) {
 			t.Errorf("%s %s (%s) is not an operation of the contract", method, template, path)
 		}
 	}
-	if len(seen) < 20 {
+	if len(seen) < 24 {
 		t.Errorf("only %d distinct operations were exercised: %v", len(seen), seen)
 	}
-	for _, removed := range []string{"/v1beta", "/assets/usage", "/assets/entities", "cancel", "/jobs/createTask", "/jobs/recordInfo"} {
+	for _, removed := range []string{"/v1beta", "cancel", "/jobs/createTask", "/jobs/recordInfo"} {
 		for operation := range seen {
 			if strings.Contains(operation, removed) {
 				t.Errorf("%s is called although it is not a default route of this package", operation)
@@ -284,7 +296,7 @@ func TestContractOperationLookup(t *testing.T) {
 	contract := readContract(t)
 	if !contractHasOperation(contract, "DELETE", "/v1/tasks/{taskId}/content") ||
 		contractHasOperation(contract, "GET", "/v1/tasks/{taskId}/content") ||
-		contractHasOperation(contract, "GET", "/api/v1/assets/usage") {
+		!contractHasOperation(contract, "GET", "/api/v1/assets/usage") {
 		t.Error("contractHasOperation does not read the contract correctly")
 	}
 }

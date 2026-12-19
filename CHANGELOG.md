@@ -7,6 +7,7 @@ This release changes public signatures; the notes below list every one.
 
 ### Added
 
+- `GetAssetsUsage`, `ListAssetEntities`, `GetAssetEntity` and paid `EnhancePrompt`.
 - Both response dialects are handled: the unified `/v1/*` surface (bare JSON, `{"error":{…}}`) and the
   job surface `/api/v1/*` (envelope). Every failure is an `*APIError` exposing `Status`, `Code`,
   `Type`, `ErrorCode`, `Message`, `Reason` and `RequestID`.
@@ -78,7 +79,7 @@ This release changes public signatures; the notes below list every one.
 - The `ErrorCode*` constants other than `ErrorCodeReviewPending` and `ErrorCodeSubmissionRejected`;
   `CodeUploadMismatch`, `CodeEmailNotVerified`, `CodeModelUnavailable`, `CodeGenerationRefunded` and
   `APIError.Refunded`.
-- Asset routes that are not in the contract: `GetAssetUsage` (`/api/v1/assets/usage`),
+- Replaced library methods: `GetAssetUsage` (`/api/v1/assets/usage`),
   `ListCharacters`, `EachCharacter`, `GetCharacter` (`/api/v1/assets/entities*`) and their types
   (`AssetCharacter`, `AssetCharacterList`, `AssetUsage`, `AssetPlan`, `AssetScope`).
 - `AssetSourceURL`, `SaveAssetInput.Index` and `SaveAssetInput.URL`; `ListAssetsOptions.CollectionID`,
