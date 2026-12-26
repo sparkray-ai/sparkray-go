@@ -1,6 +1,22 @@
 # Changelog
 
-## 0.2.0 — Unreleased
+## 0.2.1 — 2026-12-26
+
+### Added
+
+- `Options.StreamIdleTimeout` (default 5 m, negative disables) so long-running reasoning SSE streams are not interrupted by `RequestTimeout`, alongside bounded SSE line-length enforcement.
+
+### Changed
+
+- Hardened `WaitForTerminal` polling: disabled nested `GetTask` retries inside the wait loop, raised default `MaxPollInterval` from 5 s to 20 s with post-clamp ±25% jitter, honored `Retry-After` (delta-seconds and HTTP-date) with +0..25% positive jitter, and supported `X-SparkRay-Poll-After-Ms` hints while preserving caller `WaitOptions.Interval` / `MaxInterval` precedence.
+- Shared a package-level pooled default `*http.Transport` (`MaxIdleConnsPerHost=64`, `MaxIdleConns=128`, `IdleConnTimeout=90s`) via `sync.Once`, falling back cleanly when `http.DefaultTransport` is customized.
+- `Version` is `0.2.1`.
+
+### Fixed
+
+- Clamped oversized `Retry-After` and `X-SparkRay-Poll-After-Ms` values before scaling to `time.Duration`.
+
+## 0.2.0 — 2026-12-21
 
 Aligns the client with the v2 API contract (`contracts/openapi.yaml`, a copy of the canonical file).
 This release changes public signatures; the notes below list every one.

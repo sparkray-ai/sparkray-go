@@ -50,7 +50,7 @@ import (
 
 // Version is this package's version, and the only place that number is
 // written down. UserAgent derives from it.
-const Version = "0.2.0"
+const Version = "0.2.1"
 
 // UserAgent identifies this client on every API request, so a log can answer
 // "which client versions are affected". The shape matches the sibling clients
