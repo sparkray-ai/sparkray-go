@@ -38,13 +38,13 @@ import (
 	"iter"
 	"math"
 	"math/rand"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -72,6 +72,12 @@ const (
 	// media takes a while on an ordinary uplink.
 	DefaultUploadTimeout = 10 * time.Minute
 
+	// DefaultStreamIdleTimeout bounds how long Stream waits for response
+	// headers and between consecutive SSE lines. Set generously (5 minutes) so
+	// reasoning models pausing longer than DefaultRequestTimeout are not cut
+	// off mid-stream.
+	DefaultStreamIdleTimeout = 5 * time.Minute
+
 	// DefaultWaitTimeout bounds WaitForTerminal before the task's own
 	// deadlineAt is known: the 20 minute task deadline plus TaskDeadlineGrace.
 	// Once a poll returns deadlineAt, the wait ends at deadlineAt plus the
@@ -94,14 +100,15 @@ const (
 	// WebhookTolerance is the default clock skew VerifyWebhook accepts.
 	WebhookTolerance = 5 * time.Minute
 
-	minPollAfterHint        = 500 * time.Millisecond
-	maxPollAfterHint        = 30 * time.Second
-	baseRetryDelay          = 500 * time.Millisecond
-	maxRetryDelay           = 8 * time.Second
-	maxRetryAfter           = 60 * time.Second
-	maxResponseBytes        = 8 << 20
-	maxIdempotencyKeyLength = 255
-	maxRetryKeyLength       = 200
+	minPollAfterHint           = 500 * time.Millisecond
+	maxPollAfterHint           = 30 * time.Second
+	maxParsedRetryAfterSeconds = 365 * 24 * 3600
+	baseRetryDelay             = 500 * time.Millisecond
+	maxRetryDelay              = 8 * time.Second
+	maxRetryAfter              = 60 * time.Second
+	maxResponseBytes           = 8 << 20
+	maxIdempotencyKeyLength    = 255
+	maxRetryKeyLength          = 200
 )
 
 // Task states. queued and running are in flight; succeeded, failed, expired
@@ -648,7 +655,12 @@ type Options struct {
 
 	RequestTimeout time.Duration
 	UploadTimeout  time.Duration
-	WaitTimeout    time.Duration
+	// StreamIdleTimeout bounds how long Stream waits for response headers and
+	// between consecutive SSE lines (DefaultStreamIdleTimeout by default). Set
+	// a negative duration to disable the idle timeout and rely solely on the
+	// caller's context.
+	StreamIdleTimeout time.Duration
+	WaitTimeout       time.Duration
 	// MaxRetries is the number of extra attempts a retry-safe request gets
 	// (DefaultMaxRetries). Set it to -1 to disable retries entirely.
 	MaxRetries int
@@ -662,16 +674,17 @@ type Options struct {
 
 // Client calls the SparkRay API. It is safe for concurrent use.
 type Client struct {
-	apiKey         string
-	baseURL        string
-	httpClient     HTTPDoer
-	requestTimeout time.Duration
-	uploadTimeout  time.Duration
-	waitTimeout    time.Duration
-	maxRetries     int
-	now            func() time.Time
-	rand           func() float64
-	sleep          func(ctx context.Context, d time.Duration) error
+	apiKey            string
+	baseURL           string
+	httpClient        HTTPDoer
+	requestTimeout    time.Duration
+	uploadTimeout     time.Duration
+	streamIdleTimeout time.Duration
+	waitTimeout       time.Duration
+	maxRetries        int
+	now               func() time.Time
+	rand              func() float64
+	sleep             func(ctx context.Context, d time.Duration) error
 }
 
 // New builds a client. It fails when no API key is available, because every
@@ -702,16 +715,17 @@ func New(opts Options) (*Client, error) {
 	base = strings.TrimSuffix(base, "/api/v1")
 
 	client := &Client{
-		apiKey:         key,
-		baseURL:        base,
-		httpClient:     opts.HTTPClient,
-		requestTimeout: opts.RequestTimeout,
-		uploadTimeout:  opts.UploadTimeout,
-		waitTimeout:    opts.WaitTimeout,
-		maxRetries:     opts.MaxRetries,
-		now:            opts.Now,
-		rand:           opts.Rand,
-		sleep:          opts.Sleep,
+		apiKey:            key,
+		baseURL:           base,
+		httpClient:        opts.HTTPClient,
+		requestTimeout:    opts.RequestTimeout,
+		uploadTimeout:     opts.UploadTimeout,
+		streamIdleTimeout: opts.StreamIdleTimeout,
+		waitTimeout:       opts.WaitTimeout,
+		maxRetries:        opts.MaxRetries,
+		now:               opts.Now,
+		rand:              opts.Rand,
+		sleep:             opts.Sleep,
 	}
 	if client.httpClient == nil {
 		client.httpClient = defaultHTTPClient()
@@ -721,6 +735,11 @@ func New(opts Options) (*Client, error) {
 	}
 	if client.uploadTimeout <= 0 {
 		client.uploadTimeout = DefaultUploadTimeout
+	}
+	if opts.StreamIdleTimeout < 0 {
+		client.streamIdleTimeout = 0
+	} else if opts.StreamIdleTimeout == 0 {
+		client.streamIdleTimeout = DefaultStreamIdleTimeout
 	}
 	if client.maxRetries == 0 {
 		client.maxRetries = DefaultMaxRetries
@@ -741,30 +760,30 @@ func New(opts Options) (*Client, error) {
 	return client, nil
 }
 
+var (
+	sharedTransportOnce sync.Once
+	sharedTransport     *http.Transport
+)
+
 // defaultHTTPClient builds the default pooled HTTP client when callers do not
-// supply Options.HTTPClient. Go's http.DefaultTransport sets MaxIdleConnsPerHost
-// to 2, which forces constant TCP/TLS reconnects under concurrent load against a
-// single API host; raising it to 64 keeps connections warm across callers.
+// supply Options.HTTPClient. When http.DefaultTransport is a *http.Transport, a
+// single package-level clone with MaxIdleConnsPerHost=64, MaxIdleConns=128 and
+// IdleConnTimeout=90s is shared across clients so creating multiple Clients
+// never leaks idle connection pools. If http.DefaultTransport was replaced with
+// a custom RoundTripper, &http.Client{} is returned so it is never bypassed.
 func defaultHTTPClient() *http.Client {
-	var tr *http.Transport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-		tr = base.Clone()
-	} else {
-		tr = &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			ForceAttemptHTTP2:     true,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
-		}
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || base == nil {
+		return &http.Client{}
 	}
-	tr.MaxIdleConns = 128
-	tr.MaxIdleConnsPerHost = 64
-	tr.IdleConnTimeout = 90 * time.Second
-	return &http.Client{Transport: tr}
+	sharedTransportOnce.Do(func() {
+		tr := base.Clone()
+		tr.MaxIdleConns = 128
+		tr.MaxIdleConnsPerHost = 64
+		tr.IdleConnTimeout = 90 * time.Second
+		sharedTransport = tr
+	})
+	return &http.Client{Transport: sharedTransport}
 }
 
 // ── Models ──────────────────────────────────────────────────────────────
@@ -1043,6 +1062,7 @@ func (c *Client) WaitForTerminal(ctx context.Context, taskID string, opts WaitOp
 	if timeout <= 0 {
 		timeout = DefaultWaitTimeout
 	}
+	callerSpecifiedInterval := opts.Interval > 0 || opts.MaxInterval > 0
 	interval := opts.Interval
 	maxInterval := opts.MaxInterval
 	if interval <= 0 {
@@ -1109,7 +1129,7 @@ func (c *Client) WaitForTerminal(ctx context.Context, taskID string, opts WaitOp
 				timeout = time.Until(end).Round(time.Second)
 				followDeadline = false
 			}
-			if pollAfter > 0 {
+			if !callerSpecifiedInterval && pollAfter > 0 {
 				delay = c.positiveJitter(pollAfter, 0.15)
 			} else {
 				delay = c.pollJitter(interval)
@@ -2058,7 +2078,8 @@ func (c *Client) positiveJitter(d time.Duration, maxFraction float64) time.Durat
 }
 
 // parsePollAfterMs reads X-SparkRay-Poll-After-Ms and clamps it safely to
-// [minPollAfterHint, maxPollAfterHint]. Invalid or non-positive values return 0.
+// [minPollAfterHint, maxPollAfterHint] before converting to time.Duration so
+// huge header values cannot overflow int64. Invalid or non-positive values return 0.
 func parsePollAfterMs(value string) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -2068,18 +2089,18 @@ func parsePollAfterMs(value string) time.Duration {
 	if err != nil || math.IsNaN(ms) || math.IsInf(ms, 0) || ms <= 0 {
 		return 0
 	}
-	d := time.Duration(math.Round(ms)) * time.Millisecond
-	if d < minPollAfterHint {
+	if ms <= float64(minPollAfterHint/time.Millisecond) {
 		return minPollAfterHint
 	}
-	if d > maxPollAfterHint {
+	if ms >= float64(maxPollAfterHint/time.Millisecond) {
 		return maxPollAfterHint
 	}
-	return d
+	return time.Duration(math.Round(ms)) * time.Millisecond
 }
 
 // parseRetryAfter reads the header in both of its documented forms: a count of
-// seconds (integer or decimal), or an HTTP date.
+// seconds (integer or decimal), or an HTTP date. Values are clamped before
+// scaling to time.Duration so huge numeric headers cannot overflow int64.
 func parseRetryAfter(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -2089,16 +2110,25 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 		if seconds <= 0 {
 			return 0
 		}
+		if seconds >= maxParsedRetryAfterSeconds {
+			return maxParsedRetryAfterSeconds * time.Second
+		}
 		return time.Duration(seconds) * time.Second
 	}
 	if seconds, err := strconv.ParseFloat(value, 64); err == nil && !math.IsNaN(seconds) && !math.IsInf(seconds, 0) {
 		if seconds <= 0 {
 			return 0
 		}
+		if seconds >= maxParsedRetryAfterSeconds {
+			return maxParsedRetryAfterSeconds * time.Second
+		}
 		return time.Duration(math.Round(seconds * float64(time.Second)))
 	}
 	if when, err := http.ParseTime(value); err == nil {
 		if delay := when.Sub(now); delay > 0 {
+			if delay > maxParsedRetryAfterSeconds*time.Second {
+				return maxParsedRetryAfterSeconds * time.Second
+			}
 			return delay
 		}
 	}

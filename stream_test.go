@@ -231,9 +231,9 @@ func TestStreamIdleReadTimeout(t *testing.T) {
 	}()
 
 	client, err := New(Options{
-		APIKey:         testKey,
-		BaseURL:        server.URL,
-		RequestTimeout: 60 * time.Millisecond,
+		APIKey:            testKey,
+		BaseURL:           server.URL,
+		StreamIdleTimeout: 60 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -254,5 +254,42 @@ func TestStreamIdleReadTimeout(t *testing.T) {
 	}
 	if !errors.Is(streamErr, context.DeadlineExceeded) || streamErr.Partial != "partial" || streamErr.TaskID != "sr_idle" {
 		t.Errorf("streamErr = %+v", streamErr)
+	}
+}
+
+func TestStreamDoesNotCutOffReasoningPauseLongerThanRequestTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-SparkRay-Task-Id", "sr_reason")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(chunk("think")))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		time.Sleep(80 * time.Millisecond)
+		_, _ = w.Write([]byte(chunk("ing") + "data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	// Short RequestTimeout (25ms), default StreamIdleTimeout (5m): must NOT abort the 80ms reasoning pause!
+	client, err := New(Options{
+		APIKey:         testKey,
+		BaseURL:        server.URL,
+		RequestTimeout: 25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if client.streamIdleTimeout != DefaultStreamIdleTimeout {
+		t.Fatalf("streamIdleTimeout = %v, want %v", client.streamIdleTimeout, DefaultStreamIdleTimeout)
+	}
+	stream, err := client.Stream(context.Background(), streamInput)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+	drain(stream)
+	if stream.Err() != nil || stream.Text() != "thinking" {
+		t.Fatalf("err=%v text=%q, want nil and \"thinking\"", stream.Err(), stream.Text())
 	}
 }

@@ -1212,22 +1212,68 @@ func TestATransportFailureOnAReadIsRetriedThenReported(t *testing.T) {
 	}
 }
 
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
 func TestDefaultHTTPClientConfiguresPooledTransport(t *testing.T) {
-	client, err := New(Options{APIKey: testKey})
+	first, err := New(Options{APIKey: testKey})
 	if err != nil {
-		t.Fatalf("New: %v", err)
+		t.Fatalf("New(first): %v", err)
 	}
-	hc, ok := client.httpClient.(*http.Client)
+	second, err := New(Options{APIKey: testKey})
+	if err != nil {
+		t.Fatalf("New(second): %v", err)
+	}
+	hc1, ok := first.httpClient.(*http.Client)
 	if !ok {
-		t.Fatalf("httpClient = %T, want *http.Client", client.httpClient)
+		t.Fatalf("httpClient = %T, want *http.Client", first.httpClient)
 	}
-	tr, ok := hc.Transport.(*http.Transport)
-	if !ok || tr == nil {
-		t.Fatalf("Transport = %T, want non-nil *http.Transport", hc.Transport)
+	hc2, ok := second.httpClient.(*http.Client)
+	if !ok {
+		t.Fatalf("httpClient = %T, want *http.Client", second.httpClient)
 	}
-	if tr.MaxIdleConnsPerHost != 64 || tr.MaxIdleConns != 128 || tr.IdleConnTimeout != 90*time.Second {
+	tr1, ok := hc1.Transport.(*http.Transport)
+	if !ok || tr1 == nil {
+		t.Fatalf("Transport = %T, want non-nil *http.Transport", hc1.Transport)
+	}
+	tr2, ok := hc2.Transport.(*http.Transport)
+	if !ok || tr2 == nil {
+		t.Fatalf("Transport = %T, want non-nil *http.Transport", hc2.Transport)
+	}
+	if tr1 != tr2 {
+		t.Error("default clients did not share a single package-level *http.Transport")
+	}
+	if tr1.MaxIdleConnsPerHost != 64 || tr1.MaxIdleConns != 128 || tr1.IdleConnTimeout != 90*time.Second {
 		t.Errorf("transport pool = (perHost=%d, total=%d, idle=%v), want (64, 128, 90s)",
-			tr.MaxIdleConnsPerHost, tr.MaxIdleConns, tr.IdleConnTimeout)
+			tr1.MaxIdleConnsPerHost, tr1.MaxIdleConns, tr1.IdleConnTimeout)
+	}
+
+	// If http.DefaultTransport is replaced by a custom RoundTripper, New must not bypass it.
+	orig := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = orig })
+	var invoked atomic.Bool
+	http.DefaultTransport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		invoked.Store(true)
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       bodyOf(taskJSON),
+			Request:    req,
+		}, nil
+	})
+	customDefault, err := New(Options{APIKey: testKey, BaseURL: "https://api.example.invalid"})
+	if err != nil {
+		t.Fatalf("New(customDefault): %v", err)
+	}
+	if hc, ok := customDefault.httpClient.(*http.Client); !ok || hc.Transport != nil {
+		t.Fatalf("expected &http.Client{Transport: nil} when DefaultTransport is custom, got %#v", customDefault.httpClient)
+	}
+	if _, err := customDefault.GetTask(context.Background(), "sr_1"); err != nil {
+		t.Fatalf("GetTask via custom DefaultTransport: %v", err)
+	}
+	if !invoked.Load() {
+		t.Error("custom http.DefaultTransport was bypassed")
 	}
 }
 
@@ -1431,5 +1477,57 @@ func TestWaitForTerminalHonorsPollAfterHintHeader(t *testing.T) {
 	}
 	if fmt.Sprint(api.sleeps) != fmt.Sprint(want) {
 		t.Errorf("sleeps = %v, want %v", api.sleeps, want)
+	}
+}
+
+func TestWaitForTerminalExplicitIntervalIgnoresPollHintButHonorsRetryAfter(t *testing.T) {
+	running := runningTaskJSON("sr_exp")
+	api := newScriptedAPI(t,
+		scripted{status: 200, header: map[string]string{"X-SparkRay-Poll-After-Ms": "12000"}, body: running},
+		scripted{
+			status: 429,
+			header: map[string]string{"Retry-After": "5"},
+			body:   `{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}`,
+		},
+		bare(200, taskJSON),
+	)
+	client, _ := New(Options{
+		APIKey:  testKey,
+		BaseURL: api.server.URL,
+		Rand:    func() float64 { return 1.0 },
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			api.mu.Lock()
+			api.sleeps = append(api.sleeps, d)
+			api.mu.Unlock()
+			return ctx.Err()
+		},
+	})
+	if _, err := client.WaitForTerminal(context.Background(), "sr_exp", WaitOptions{
+		Timeout:     time.Minute,
+		Interval:    500 * time.Millisecond,
+		MaxInterval: 1000 * time.Millisecond,
+	}); err != nil {
+		t.Fatalf("WaitForTerminal: %v", err)
+	}
+	// Poll 1 ignores 12s hint: 500ms * 1.25 = 625ms. Poll 2 obeys 429 Retry-After: 5s * 1.25 = 6250ms.
+	want := []time.Duration{625 * time.Millisecond, 6250 * time.Millisecond}
+	if fmt.Sprint(api.sleeps) != fmt.Sprint(want) {
+		t.Errorf("sleeps = %v, want %v", api.sleeps, want)
+	}
+}
+
+func TestHugePollAfterAndRetryAfterValuesClampWithoutOverflow(t *testing.T) {
+	if got := parsePollAfterMs("99999999999999999999"); got != maxPollAfterHint {
+		t.Errorf("parsePollAfterMs(huge) = %v, want %v", got, maxPollAfterHint)
+	}
+	if got := parsePollAfterMs("1e30"); got != maxPollAfterHint {
+		t.Errorf("parsePollAfterMs(1e30) = %v, want %v", got, maxPollAfterHint)
+	}
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	maxRA := maxParsedRetryAfterSeconds * time.Second
+	for _, huge := range []string{"99999999999999999999", "999999999999", "1e25"} {
+		if got := parseRetryAfter(huge, now); got != maxRA {
+			t.Errorf("parseRetryAfter(%q) = %v, want %v", huge, got, maxRA)
+		}
 	}
 }

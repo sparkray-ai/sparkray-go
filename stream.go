@@ -113,8 +113,8 @@ func (c *Client) Stream(ctx context.Context, in StreamInput) (*Stream, error) {
 	}
 	var headerTimedOut atomic.Bool
 	var headerTimer *time.Timer
-	if c.requestTimeout > 0 {
-		headerTimer = time.AfterFunc(c.requestTimeout, func() {
+	if c.streamIdleTimeout > 0 {
+		headerTimer = time.AfterFunc(c.streamIdleTimeout, func() {
 			headerTimedOut.Store(true)
 			cancel()
 		})
@@ -157,7 +157,7 @@ func (c *Client) Stream(ctx context.Context, in StreamInput) (*Stream, error) {
 		cancel:       cancel,
 		ctx:          ctx,
 		reader:       bufio.NewReader(resp.Body),
-		idleTimeout:  c.requestTimeout,
+		idleTimeout:  c.streamIdleTimeout,
 		maxLineBytes: maxResponseBytes,
 	}, nil
 }
