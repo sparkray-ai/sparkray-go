@@ -271,8 +271,8 @@ func TestRetryAfterIsHonouredButNeverSleptPastAMinute(t *testing.T) {
 	if _, err := short.client(t).GetTask(context.Background(), "sr_1"); err != nil {
 		t.Fatalf("GetTask: %v", err)
 	}
-	if len(short.sleeps) != 1 || short.sleeps[0] != 3*time.Second {
-		t.Errorf("sleeps = %v, want [3s]", short.sleeps)
+	if len(short.sleeps) != 1 || short.sleeps[0] < 3*time.Second || short.sleeps[0] > 3750*time.Millisecond {
+		t.Errorf("sleeps = %v, want within [3s, 3.75s]", short.sleeps)
 	}
 
 	long := newScriptedAPI(t,
@@ -1209,5 +1209,227 @@ func TestATransportFailureOnAReadIsRetriedThenReported(t *testing.T) {
 	var transport *transportError
 	if !errors.As(err, &transport) || calls != 3 {
 		t.Fatalf("err %v after %d calls", err, calls)
+	}
+}
+
+func TestDefaultHTTPClientConfiguresPooledTransport(t *testing.T) {
+	client, err := New(Options{APIKey: testKey})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	hc, ok := client.httpClient.(*http.Client)
+	if !ok {
+		t.Fatalf("httpClient = %T, want *http.Client", client.httpClient)
+	}
+	tr, ok := hc.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("Transport = %T, want non-nil *http.Transport", hc.Transport)
+	}
+	if tr.MaxIdleConnsPerHost != 64 || tr.MaxIdleConns != 128 || tr.IdleConnTimeout != 90*time.Second {
+		t.Errorf("transport pool = (perHost=%d, total=%d, idle=%v), want (64, 128, 90s)",
+			tr.MaxIdleConnsPerHost, tr.MaxIdleConns, tr.IdleConnTimeout)
+	}
+}
+
+func TestWaitForTerminalHasZeroInnerRetryAmplification(t *testing.T) {
+	api := newScriptedAPI(t,
+		scripted{status: 429, body: `{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}`},
+		v1Failed(503, "api_error", "unavailable", "unavailable"),
+		bare(200, taskJSON),
+	)
+	client, err := New(Options{
+		APIKey:     testKey,
+		BaseURL:    api.server.URL,
+		MaxRetries: 2,
+		Rand:       func() float64 { return 0.5 },
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			api.mu.Lock()
+			api.sleeps = append(api.sleeps, d)
+			api.mu.Unlock()
+			return ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	task, err := client.WaitForTerminal(context.Background(), "sr_1", WaitOptions{Timeout: 5 * time.Minute})
+	if err != nil || task.State != StateSucceeded {
+		t.Fatalf("task=%+v err=%v", task, err)
+	}
+	if got := len(api.requests()); got != 3 {
+		t.Errorf("requests = %d, want 3 (no inner 3x retry amplification)", got)
+	}
+	if got := len(api.sleeps); got != 2 {
+		t.Errorf("sleeps = %d, want 2", got)
+	}
+}
+
+func TestWaitForTerminalHonorsRetryAfterWithPositiveJitter(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	httpDate := now.Add(40 * time.Second).UTC().Format(http.TimeFormat)
+	api := newScriptedAPI(t,
+		scripted{
+			status: 429,
+			header: map[string]string{"Retry-After": "120"},
+			body:   `{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}`,
+		},
+		scripted{
+			status: 503,
+			header: map[string]string{"Retry-After": httpDate},
+			body:   `{"error":{"message":"unavailable","type":"api_error","code":"unavailable"}}`,
+		},
+		bare(200, taskJSON),
+	)
+	client, err := New(Options{
+		APIKey:     testKey,
+		BaseURL:    api.server.URL,
+		MaxRetries: 2,
+		Now:        func() time.Time { return now },
+		Rand:       func() float64 { return 1.0 }, // +25% positive jitter
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			api.mu.Lock()
+			api.sleeps = append(api.sleeps, d)
+			api.mu.Unlock()
+			return ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	task, err := client.WaitForTerminal(context.Background(), "sr_1", WaitOptions{Timeout: 10 * time.Minute})
+	if err != nil || task.State != StateSucceeded {
+		t.Fatalf("task=%+v err=%v", task, err)
+	}
+	if len(api.requests()) != 3 {
+		t.Fatalf("requests = %d, want 3", len(api.requests()))
+	}
+	// 120s * 1.25 = 150s (never discarded to 5s!), 40s * 1.25 = 50s.
+	if len(api.sleeps) != 2 || api.sleeps[0] != 150*time.Second || api.sleeps[1] != 50*time.Second {
+		t.Errorf("sleeps = %v, want [150s 50s]", api.sleeps)
+	}
+}
+
+func TestWaitForTerminalProgressiveBackoffJitterAndCustomIntervals(t *testing.T) {
+	running := runningTaskJSON("sr_prog")
+	answers := make([]scripted, 9)
+	for i := 0; i < 8; i++ {
+		answers[i] = bare(200, running)
+	}
+	answers[8] = bare(200, taskJSON)
+	api := newScriptedAPI(t, answers...)
+	client, _ := New(Options{
+		APIKey:  testKey,
+		BaseURL: api.server.URL,
+		Rand:    func() float64 { return 0.5 },
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			api.mu.Lock()
+			api.sleeps = append(api.sleeps, d)
+			api.mu.Unlock()
+			return ctx.Err()
+		},
+	})
+	if _, err := client.WaitForTerminal(context.Background(), "sr_prog", WaitOptions{Timeout: 10 * time.Minute}); err != nil {
+		t.Fatalf("WaitForTerminal: %v", err)
+	}
+	want := []time.Duration{
+		2 * time.Second,
+		3 * time.Second,
+		4500 * time.Millisecond,
+		6750 * time.Millisecond,
+		10125 * time.Millisecond,
+		15187500 * time.Microsecond,
+		20 * time.Second,
+		20 * time.Second,
+	}
+	if len(api.sleeps) != len(want) {
+		t.Fatalf("sleeps = %v, want %v", api.sleeps, want)
+	}
+	for i := range want {
+		if api.sleeps[i] != want[i] {
+			t.Errorf("sleep[%d] = %v, want %v", i, api.sleeps[i], want[i])
+		}
+	}
+
+	// Non-clamped jitter at high attempt counts: Rand=0 -> 15s, Rand=1 -> 25s (never flat 20s).
+	var lowLast, highLast time.Duration
+	for _, tc := range []struct {
+		r   float64
+		out *time.Duration
+	}{{0, &lowLast}, {1, &highLast}} {
+		a := newScriptedAPI(t, answers...)
+		c, _ := New(Options{
+			APIKey:  testKey,
+			BaseURL: a.server.URL,
+			Rand:    func() float64 { return tc.r },
+			Sleep: func(ctx context.Context, d time.Duration) error {
+				*tc.out = d
+				return ctx.Err()
+			},
+		})
+		if _, err := c.WaitForTerminal(context.Background(), "sr_prog", WaitOptions{Timeout: 10 * time.Minute}); err != nil {
+			t.Fatalf("WaitForTerminal(r=%v): %v", tc.r, err)
+		}
+	}
+	if lowLast != 15*time.Second || highLast != 25*time.Second {
+		t.Errorf("high-attempt jitter = [%v, %v], want [15s, 25s]", lowLast, highLast)
+	}
+
+	// Caller custom Interval and MaxInterval are strictly honored.
+	customAPI := newScriptedAPI(t, bare(200, running), bare(200, running), bare(200, running), bare(200, taskJSON))
+	customClient, _ := New(Options{
+		APIKey:  testKey,
+		BaseURL: customAPI.server.URL,
+		Rand:    func() float64 { return 0.5 },
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			customAPI.mu.Lock()
+			customAPI.sleeps = append(customAPI.sleeps, d)
+			customAPI.mu.Unlock()
+			return ctx.Err()
+		},
+	})
+	if _, err := customClient.WaitForTerminal(context.Background(), "sr_prog", WaitOptions{
+		Timeout:     time.Minute,
+		Interval:    500 * time.Millisecond,
+		MaxInterval: 1000 * time.Millisecond,
+	}); err != nil {
+		t.Fatalf("custom WaitForTerminal: %v", err)
+	}
+	wantCustom := []time.Duration{500 * time.Millisecond, 750 * time.Millisecond, 1000 * time.Millisecond}
+	if fmt.Sprint(customAPI.sleeps) != fmt.Sprint(wantCustom) {
+		t.Errorf("custom sleeps = %v, want %v", customAPI.sleeps, wantCustom)
+	}
+}
+
+func TestWaitForTerminalHonorsPollAfterHintHeader(t *testing.T) {
+	running := runningTaskJSON("sr_hint")
+	api := newScriptedAPI(t,
+		scripted{status: 200, header: map[string]string{"X-SparkRay-Poll-After-Ms": "100"}, body: running},
+		scripted{status: 200, header: map[string]string{"X-SparkRay-Poll-After-Ms": "8000"}, body: running},
+		scripted{status: 200, header: map[string]string{"X-SparkRay-Poll-After-Ms": "99999"}, body: running},
+		scripted{status: 200, header: map[string]string{"X-SparkRay-Poll-After-Ms": "bogus"}, body: running},
+		bare(200, taskJSON),
+	)
+	client, _ := New(Options{
+		APIKey:  testKey,
+		BaseURL: api.server.URL,
+		Rand:    func() float64 { return 1.0 }, // +15% on hint, +25% on fallback
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			api.mu.Lock()
+			api.sleeps = append(api.sleeps, d)
+			api.mu.Unlock()
+			return ctx.Err()
+		},
+	})
+	if _, err := client.WaitForTerminal(context.Background(), "sr_hint", WaitOptions{Timeout: 10 * time.Minute}); err != nil {
+		t.Fatalf("WaitForTerminal: %v", err)
+	}
+	want := []time.Duration{
+		575 * time.Millisecond,     // 100ms clamped to 500ms * 1.15
+		9200 * time.Millisecond,    // 8000ms * 1.15
+		34500 * time.Millisecond,   // 99999ms clamped to 30000ms * 1.15
+		8437500 * time.Microsecond, // fallback attempt 3: 6750ms * 1.25
+	}
+	if fmt.Sprint(api.sleeps) != fmt.Sprint(want) {
+		t.Errorf("sleeps = %v, want %v", api.sleeps, want)
 	}
 }

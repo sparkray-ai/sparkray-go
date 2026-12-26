@@ -10,7 +10,12 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 )
+
+var errStreamLineTooLong = errors.New("sparkray: stream line exceeded maximum length")
 
 // StreamInput is the body of a streamed text request.
 type StreamInput struct {
@@ -60,12 +65,17 @@ type Stream struct {
 	Model     string
 	RequestID string
 
-	body   io.ReadCloser
-	reader *bufio.Reader
-	chunk  *StreamChunk
-	text   strings.Builder
-	err    error
-	done   bool
+	mu           sync.Mutex
+	body         io.ReadCloser
+	cancel       context.CancelFunc
+	ctx          context.Context
+	reader       *bufio.Reader
+	idleTimeout  time.Duration
+	maxLineBytes int
+	chunk        *StreamChunk
+	text         strings.Builder
+	err          error
+	done         bool
 }
 
 // Stream runs a text model (POST /api/v1/jobs/stream) and returns the open
@@ -95,18 +105,38 @@ func (c *Client) Stream(ctx context.Context, in StreamInput) (*Stream, error) {
 		}
 		spec.headers["Idempotency-Key"] = key
 	}
-	req, err := c.newRequest(ctx, spec)
+	streamCtx, cancel := context.WithCancel(ctx)
+	req, err := c.newRequest(streamCtx, spec)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
+	var headerTimedOut atomic.Bool
+	var headerTimer *time.Timer
+	if c.requestTimeout > 0 {
+		headerTimer = time.AfterFunc(c.requestTimeout, func() {
+			headerTimedOut.Store(true)
+			cancel()
+		})
+	}
 	resp, err := c.httpClient.Do(req)
+	if headerTimer != nil {
+		headerTimer.Stop()
+	}
 	if err != nil {
+		cancel()
+		if headerTimedOut.Load() && ctx.Err() == nil {
+			err = context.DeadlineExceeded
+		}
 		return nil, &transportError{method: spec.method, path: spec.path, err: err}
 	}
 
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if resp.StatusCode/100 != 2 || mediaType != "text/event-stream" {
-		defer func() { _ = resp.Body.Close() }()
+		defer func() {
+			_ = resp.Body.Close()
+			cancel()
+		}()
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 		apiErr, _ := c.decode(spec, resp.StatusCode, resp.Header, raw)
 		if apiErr == nil {
@@ -120,11 +150,15 @@ func (c *Client) Stream(ctx context.Context, in StreamInput) (*Stream, error) {
 		return nil, apiErr
 	}
 	return &Stream{
-		TaskID:    resp.Header.Get("X-SparkRay-Task-Id"),
-		Model:     resp.Header.Get("X-SparkRay-Model"),
-		RequestID: requestIDFrom(resp.Header, ""),
-		body:      resp.Body,
-		reader:    bufio.NewReader(resp.Body),
+		TaskID:       resp.Header.Get("X-SparkRay-Task-Id"),
+		Model:        resp.Header.Get("X-SparkRay-Model"),
+		RequestID:    requestIDFrom(resp.Header, ""),
+		body:         resp.Body,
+		cancel:       cancel,
+		ctx:          ctx,
+		reader:       bufio.NewReader(resp.Body),
+		idleTimeout:  c.requestTimeout,
+		maxLineBytes: maxResponseBytes,
 	}, nil
 }
 
@@ -135,7 +169,17 @@ func (s *Stream) Next() bool {
 		return false
 	}
 	for {
-		line, readErr := s.reader.ReadString('\n')
+		line, readErr := s.readLine()
+		if errors.Is(readErr, errStreamLineTooLong) {
+			_ = s.Close()
+			s.err = &StreamError{
+				TaskID:  s.TaskID,
+				Partial: s.text.String(),
+				Message: fmt.Sprintf("stream line exceeded %d bytes", s.lineLimit()),
+				Err:     readErr,
+			}
+			return false
+		}
 		line = strings.TrimRight(line, "\r\n")
 		if data, ok := strings.CutPrefix(line, "data:"); ok {
 			data = strings.TrimSpace(data)
@@ -155,6 +199,54 @@ func (s *Stream) Next() bool {
 			s.err = &StreamError{TaskID: s.TaskID, Partial: s.text.String(), Interrupted: true, Err: cause}
 			return false
 		}
+	}
+}
+
+func (s *Stream) lineLimit() int {
+	if s.maxLineBytes > 0 {
+		return s.maxLineBytes
+	}
+	return maxResponseBytes
+}
+
+func (s *Stream) readLine() (string, error) {
+	var timedOut atomic.Bool
+	var timer *time.Timer
+	s.mu.Lock()
+	cancel := s.cancel
+	s.mu.Unlock()
+	if s.idleTimeout > 0 && cancel != nil {
+		timer = time.AfterFunc(s.idleTimeout, func() {
+			timedOut.Store(true)
+			cancel()
+		})
+	}
+	line, err := s.readBoundedLine()
+	if timer != nil {
+		timer.Stop()
+	}
+	if timedOut.Load() && (s.ctx == nil || s.ctx.Err() == nil) {
+		return "", context.DeadlineExceeded
+	}
+	return line, err
+}
+
+func (s *Stream) readBoundedLine() (string, error) {
+	limit := s.lineLimit()
+	var buf []byte
+	for {
+		frag, err := s.reader.ReadSlice('\n')
+		if len(buf)+len(frag) > limit {
+			return "", errStreamLineTooLong
+		}
+		if err != bufio.ErrBufferFull {
+			if len(buf) == 0 {
+				return string(frag), err
+			}
+			buf = append(buf, frag...)
+			return string(buf), err
+		}
+		buf = append(buf, frag...)
 	}
 }
 
@@ -211,10 +303,17 @@ func (s *Stream) Err() error { return s.err }
 
 // Close releases the connection. It is safe to call more than once.
 func (s *Stream) Close() error {
-	if s.body == nil {
+	s.mu.Lock()
+	cancel := s.cancel
+	s.cancel = nil
+	body := s.body
+	s.body = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if body == nil {
 		return nil
 	}
-	err := s.body.Close()
-	s.body = nil
-	return err
+	return body.Close()
 }

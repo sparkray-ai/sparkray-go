@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func sse(body string) scripted {
@@ -180,5 +182,77 @@ func TestStreamArgumentsAndTransportFailures(t *testing.T) {
 	})})
 	if _, err := offline.Stream(context.Background(), streamInput); err == nil || calls != 1 {
 		t.Errorf("err %v after %d calls", err, calls)
+	}
+}
+
+func TestStreamEnforcesMaxLineLength(t *testing.T) {
+	huge := "data: " + strings.Repeat("a", 8192) + "\n\n"
+	api := newScriptedAPI(t, sse(chunk("ok")+huge))
+	stream, err := api.client(t).Stream(context.Background(), streamInput)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+	stream.maxLineBytes = 512
+
+	if !stream.Next() || stream.Text() != "ok" {
+		t.Fatalf("expected first valid chunk, err=%v text=%q", stream.Err(), stream.Text())
+	}
+	if stream.Next() {
+		t.Fatal("oversized SSE line should terminate the stream")
+	}
+	var streamErr *StreamError
+	if !errors.As(stream.Err(), &streamErr) || !errors.Is(stream.Err(), ErrStreamFailed) {
+		t.Fatalf("err = %v, want ErrStreamFailed", stream.Err())
+	}
+	if streamErr.Partial != "ok" || streamErr.TaskID != "sr_s" || !strings.Contains(streamErr.Message, "512") {
+		t.Errorf("streamErr = %+v", streamErr)
+	}
+}
+
+func TestStreamIdleReadTimeout(t *testing.T) {
+	unblock := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-SparkRay-Task-Id", "sr_idle")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(chunk("partial")))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-unblock:
+		}
+	}))
+	defer func() {
+		close(unblock)
+		server.Close()
+	}()
+
+	client, err := New(Options{
+		APIKey:         testKey,
+		BaseURL:        server.URL,
+		RequestTimeout: 60 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	stream, err := client.Stream(context.Background(), streamInput)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	defer stream.Close()
+
+	parts := drain(stream)
+	if strings.Join(parts, "") != "partial" {
+		t.Errorf("parts = %v, want [partial]", parts)
+	}
+	var streamErr *StreamError
+	if !errors.As(stream.Err(), &streamErr) || !errors.Is(stream.Err(), ErrStreamInterrupted) {
+		t.Fatalf("err = %v, want ErrStreamInterrupted", stream.Err())
+	}
+	if !errors.Is(streamErr, context.DeadlineExceeded) || streamErr.Partial != "partial" || streamErr.TaskID != "sr_idle" {
+		t.Errorf("streamErr = %+v", streamErr)
 	}
 }

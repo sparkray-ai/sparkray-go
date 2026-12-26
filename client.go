@@ -36,7 +36,9 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -84,7 +86,7 @@ const (
 	// by half on every pass and stops at MaxPollInterval.
 	DefaultPollInterval = 2 * time.Second
 	// MaxPollInterval caps the growth of the polling gap.
-	MaxPollInterval = 5 * time.Second
+	MaxPollInterval = 20 * time.Second
 
 	// DefaultMaxRetries is how many extra attempts a retry-safe request gets.
 	DefaultMaxRetries = 2
@@ -92,6 +94,8 @@ const (
 	// WebhookTolerance is the default clock skew VerifyWebhook accepts.
 	WebhookTolerance = 5 * time.Minute
 
+	minPollAfterHint        = 500 * time.Millisecond
+	maxPollAfterHint        = 30 * time.Second
 	baseRetryDelay          = 500 * time.Millisecond
 	maxRetryDelay           = 8 * time.Second
 	maxRetryAfter           = 60 * time.Second
@@ -710,7 +714,7 @@ func New(opts Options) (*Client, error) {
 		sleep:          opts.Sleep,
 	}
 	if client.httpClient == nil {
-		client.httpClient = &http.Client{}
+		client.httpClient = defaultHTTPClient()
 	}
 	if client.requestTimeout <= 0 {
 		client.requestTimeout = DefaultRequestTimeout
@@ -735,6 +739,32 @@ func New(opts Options) (*Client, error) {
 		client.sleep = sleepWithContext
 	}
 	return client, nil
+}
+
+// defaultHTTPClient builds the default pooled HTTP client when callers do not
+// supply Options.HTTPClient. Go's http.DefaultTransport sets MaxIdleConnsPerHost
+// to 2, which forces constant TCP/TLS reconnects under concurrent load against a
+// single API host; raising it to 64 keeps connections warm across callers.
+func defaultHTTPClient() *http.Client {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	tr.MaxIdleConns = 128
+	tr.MaxIdleConnsPerHost = 64
+	tr.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: tr}
 }
 
 // ── Models ──────────────────────────────────────────────────────────────
@@ -966,10 +996,31 @@ type WaitOptions struct {
 	AcceptPendingAssets bool
 }
 
+// pollTask performs a single-attempt task read inside WaitForTerminal (no
+// nested retry amplification) and extracts any X-SparkRay-Poll-After-Ms hint.
+func (c *Client) pollTask(ctx context.Context, id string) (*Task, time.Duration, error) {
+	out := &Task{}
+	var respHeader http.Header
+	if err := c.do(ctx, request{
+		method:     http.MethodGet,
+		path:       "/v1/tasks/" + url.PathEscape(id),
+		dialect:    unifiedSurface,
+		replayable: false,
+		out:        out,
+		respHeader: &respHeader,
+	}); err != nil {
+		return nil, 0, err
+	}
+	return out, parsePollAfterMs(respHeader.Get("X-SparkRay-Poll-After-Ms")), nil
+}
+
 // WaitForTerminal polls a task until it stops being queued or running, backing
-// off between reads, and returns the terminal record. A failed, expired or
-// canceled task is returned with a nil error; call Task.Err to turn it into a
-// *TaskFailedError (Run does).
+// off progressively (2s -> 3s -> 4.5s, up to 20s by default) with jitter, and
+// returns the terminal record. Each poll is a single attempt so transient errors
+// and 429s never trigger nested retry amplification; Retry-After (seconds or
+// HTTP-date) and X-SparkRay-Poll-After-Ms hints are honored inside the wait
+// budget. A failed, expired or canceled task is returned with a nil error; call
+// Task.Err to turn it into a *TaskFailedError (Run does).
 //
 // A task under review (ErrorCodeReviewPending) is still in flight and is
 // polled like any other. Transient poll failures — network errors, 429 and
@@ -980,7 +1031,8 @@ type WaitOptions struct {
 // task ID, and the task keeps running and is billed normally. Resume polling
 // with that ID; never resubmit.
 func (c *Client) WaitForTerminal(ctx context.Context, taskID string, opts WaitOptions) (*Task, error) {
-	if _, err := requireID(taskID, "taskID"); err != nil {
+	id, err := requireID(taskID, "taskID")
+	if err != nil {
 		return nil, err
 	}
 	timeout := opts.Timeout
@@ -992,13 +1044,19 @@ func (c *Client) WaitForTerminal(ctx context.Context, taskID string, opts WaitOp
 		timeout = DefaultWaitTimeout
 	}
 	interval := opts.Interval
+	maxInterval := opts.MaxInterval
 	if interval <= 0 {
 		interval = DefaultPollInterval
+		if maxInterval > 0 && maxInterval < interval {
+			interval = maxInterval
+		}
 	}
-	maxInterval := opts.MaxInterval
 	if maxInterval <= 0 {
-		maxInterval = MaxPollInterval
+		maxInterval = max(MaxPollInterval, interval)
+	} else if maxInterval < interval {
+		maxInterval = interval
 	}
+	initialInterval := interval
 
 	var cancels []context.CancelFunc
 	defer func() {
@@ -1010,13 +1068,31 @@ func (c *Client) WaitForTerminal(ctx context.Context, taskID string, opts WaitOp
 	cancels = append(cancels, cancel)
 
 	lastState := ""
+	consecutiveErrors := 0
 	for {
-		task, err := c.GetTask(waitCtx, taskID)
+		task, pollAfter, err := c.pollTask(waitCtx, id)
+		var delay time.Duration
 		if err != nil {
-			if fatal := c.waitError(ctx, waitCtx, taskID, timeout, lastState, err); fatal != nil {
+			if fatal := c.waitError(ctx, waitCtx, id, timeout, lastState, err); fatal != nil {
 				return nil, fatal
 			}
+			consecutiveErrors++
+			pollDelay := c.pollJitter(interval)
+			errBase := initialInterval * time.Duration(1<<uint(min(consecutiveErrors, 10)))
+			if errBase <= 0 || errBase > maxInterval {
+				errBase = maxInterval
+			}
+			errDelay := c.pollJitter(errBase)
+			delay = max(pollDelay, errDelay)
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
+				retryDelay := c.positiveJitter(apiErr.RetryAfter, 0.25)
+				if retryDelay > delay {
+					delay = retryDelay
+				}
+			}
 		} else {
+			consecutiveErrors = 0
 			lastState = task.State
 			if !task.InFlight() && (opts.AcceptPendingAssets || !task.HasPendingAssets()) {
 				return task, nil
@@ -1033,16 +1109,32 @@ func (c *Client) WaitForTerminal(ctx context.Context, taskID string, opts WaitOp
 				timeout = time.Until(end).Round(time.Second)
 				followDeadline = false
 			}
+			if pollAfter > 0 {
+				delay = c.positiveJitter(pollAfter, 0.15)
+			} else {
+				delay = c.pollJitter(interval)
+			}
 		}
-		if err := c.sleep(waitCtx, c.jitter(interval)); err != nil {
-			if fatal := c.waitError(ctx, waitCtx, taskID, timeout, lastState, err); fatal != nil {
+		if dl, ok := waitCtx.Deadline(); ok {
+			remaining := time.Until(dl)
+			if remaining <= 0 {
+				return nil, &WaitTimeoutError{TaskID: id, Timeout: timeout, LastState: lastState}
+			}
+			if delay > remaining {
+				delay = remaining
+			}
+		}
+		if err := c.sleep(waitCtx, delay); err != nil {
+			if fatal := c.waitError(ctx, waitCtx, id, timeout, lastState, err); fatal != nil {
 				return nil, fatal
 			}
-			return nil, &WaitTimeoutError{TaskID: taskID, Timeout: timeout, LastState: lastState}
+			return nil, &WaitTimeoutError{TaskID: id, Timeout: timeout, LastState: lastState}
 		}
-		if interval = interval * 3 / 2; interval > maxInterval {
-			interval = maxInterval
+		nextInterval := time.Duration(math.Round(float64(interval) * 1.5))
+		if nextInterval <= 0 || nextInterval > maxInterval {
+			nextInterval = maxInterval
 		}
+		interval = nextInterval
 	}
 }
 
@@ -1714,6 +1806,7 @@ type request struct {
 	// only resent when an idempotency key makes the duplicate harmless.
 	replayable bool
 	out        any
+	respHeader *http.Header
 	// op marks calls whose errors are classified differently (a 503 on a
 	// quote means pricing is unavailable).
 	op operation
@@ -1750,6 +1843,9 @@ func (c *Client) do(ctx context.Context, spec request) error {
 			return apiErr
 		}
 
+		if spec.respHeader != nil {
+			*spec.respHeader = header
+		}
 		if spec.out == nil {
 			return nil
 		}
@@ -1884,12 +1980,12 @@ func (c *Client) attempt(ctx context.Context, spec request) (int, http.Header, [
 	return resp.StatusCode, resp.Header, body, nil
 }
 
-// backoff waits as long as the server asked, and otherwise doubles from 0.5 s
-// with jitter, capped at 8 s, so that a batch of failures does not come back
-// as one thundering herd.
+// backoff waits as long as the server asked (with +0..25% positive jitter so
+// synchronized clients spread out), and otherwise doubles from 0.5 s with
+// jitter, capped at 8 s.
 func (c *Client) backoff(attempt int, retryAfter time.Duration) time.Duration {
 	if retryAfter > 0 {
-		return retryAfter
+		return c.positiveJitter(retryAfter, 0.25)
 	}
 	delay := time.Duration(1<<uint(min(attempt, 16))) * baseRetryDelay
 	if delay <= 0 || delay > maxRetryDelay {
@@ -1939,8 +2035,51 @@ func (c *Client) jitter(d time.Duration) time.Duration {
 	return time.Duration(float64(d) * (0.8 + 0.4*c.rand()))
 }
 
+// pollJitter applies ±25 percent jitter after clamping so capped poll intervals
+// stay spread across concurrent callers.
+func (c *Client) pollJitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	jittered := time.Duration(math.Round(float64(d) * (0.75 + 0.5*c.rand())))
+	if jittered <= 0 {
+		return time.Nanosecond
+	}
+	return jittered
+}
+
+// positiveJitter adds 0..maxFraction positive jitter so callers never wake
+// earlier than a server-requested Retry-After or poll hint.
+func (c *Client) positiveJitter(d time.Duration, maxFraction float64) time.Duration {
+	if d <= 0 || maxFraction <= 0 {
+		return d
+	}
+	return time.Duration(math.Round(float64(d) * (1.0 + c.rand()*maxFraction)))
+}
+
+// parsePollAfterMs reads X-SparkRay-Poll-After-Ms and clamps it safely to
+// [minPollAfterHint, maxPollAfterHint]. Invalid or non-positive values return 0.
+func parsePollAfterMs(value string) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	ms, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(ms) || math.IsInf(ms, 0) || ms <= 0 {
+		return 0
+	}
+	d := time.Duration(math.Round(ms)) * time.Millisecond
+	if d < minPollAfterHint {
+		return minPollAfterHint
+	}
+	if d > maxPollAfterHint {
+		return maxPollAfterHint
+	}
+	return d
+}
+
 // parseRetryAfter reads the header in both of its documented forms: a count of
-// seconds, or an HTTP date.
+// seconds (integer or decimal), or an HTTP date.
 func parseRetryAfter(value string, now time.Time) time.Duration {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -1951,6 +2090,12 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 			return 0
 		}
 		return time.Duration(seconds) * time.Second
+	}
+	if seconds, err := strconv.ParseFloat(value, 64); err == nil && !math.IsNaN(seconds) && !math.IsInf(seconds, 0) {
+		if seconds <= 0 {
+			return 0
+		}
+		return time.Duration(math.Round(seconds * float64(time.Second)))
 	}
 	if when, err := http.ParseTime(value); err == nil {
 		if delay := when.Sub(now); delay > 0 {
