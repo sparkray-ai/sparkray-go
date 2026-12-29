@@ -72,6 +72,7 @@ type Stream struct {
 	reader       *bufio.Reader
 	idleTimeout  time.Duration
 	maxLineBytes int
+	redact       func(string) string
 	chunk        *StreamChunk
 	text         strings.Builder
 	err          error
@@ -128,7 +129,7 @@ func (c *Client) Stream(ctx context.Context, in StreamInput) (*Stream, error) {
 		if headerTimedOut.Load() && ctx.Err() == nil {
 			err = context.DeadlineExceeded
 		}
-		return nil, &transportError{method: spec.method, path: spec.path, err: err}
+		return nil, c.transportFailure(spec, err)
 	}
 
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -143,14 +144,14 @@ func (c *Client) Stream(ctx context.Context, in StreamInput) (*Stream, error) {
 			// A 2xx that is not an event stream: an envelope we cannot read as one.
 			apiErr = &APIError{
 				Status:    resp.StatusCode,
-				Message:   fmt.Sprintf("expected an event stream, got %q: %s", mediaType, snippet(raw)),
-				RequestID: requestIDFrom(resp.Header, ""),
+				Message:   c.redact(fmt.Sprintf("expected an event stream, got %q: %s", mediaType, snippet(raw))),
+				RequestID: c.redact(requestIDFrom(resp.Header, "")),
 			}
 		}
 		return nil, apiErr
 	}
 	return &Stream{
-		TaskID:       resp.Header.Get("X-SparkRay-Task-Id"),
+		TaskID:       c.redact(resp.Header.Get("X-SparkRay-Task-Id")),
 		Model:        resp.Header.Get("X-SparkRay-Model"),
 		RequestID:    requestIDFrom(resp.Header, ""),
 		body:         resp.Body,
@@ -159,6 +160,7 @@ func (c *Client) Stream(ctx context.Context, in StreamInput) (*Stream, error) {
 		reader:       bufio.NewReader(resp.Body),
 		idleTimeout:  c.streamIdleTimeout,
 		maxLineBytes: maxResponseBytes,
+		redact:       c.redact,
 	}, nil
 }
 
@@ -256,7 +258,7 @@ func (s *Stream) accept(data string) bool {
 		Error json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(data), &probe); err != nil {
-		s.err = &StreamError{TaskID: s.TaskID, Partial: s.text.String(), Message: "malformed stream event: " + snippet([]byte(data))}
+		s.err = &StreamError{TaskID: s.TaskID, Partial: s.text.String(), Message: "malformed stream event: " + snippet([]byte(s.redact(data)))}
 		return false
 	}
 	if len(probe.Error) > 0 && string(probe.Error) != "null" {
@@ -276,6 +278,9 @@ func (s *Stream) accept(data string) bool {
 			_ = json.Unmarshal(probe.Error, &text)
 			streamErr.Message = text
 		}
+		streamErr.Message = s.redact(streamErr.Message)
+		streamErr.Type = s.redact(streamErr.Type)
+		streamErr.Code = s.redact(streamErr.Code)
 		s.err = streamErr
 		return false
 	}

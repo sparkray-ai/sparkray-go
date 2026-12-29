@@ -293,3 +293,68 @@ func TestStreamDoesNotCutOffReasoningPauseLongerThanRequestTimeout(t *testing.T)
 		t.Fatalf("err=%v text=%q, want nil and \"thinking\"", stream.Err(), stream.Text())
 	}
 }
+
+func TestSSEErrorRedactsTheKeyAndKeepsPartialText(t *testing.T) {
+	api := newScriptedAPI(t, sse(chunk("seen")+`data: {"error":{"message":"denied `+testKey+`"}}`+"\r\n\r\n"))
+	stream, err := api.client(t).Stream(context.Background(), StreamInput{Model: "m", IdempotencyKey: "once"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	drain(stream)
+	var failure *StreamError
+	if !errors.As(stream.Err(), &failure) || failure.Partial != "seen" || failure.TaskID != "sr_s" {
+		t.Fatal("lost partial output or task ID")
+	}
+	if strings.Contains(failure.Error(), testKey) || !strings.Contains(failure.Message, "denied") {
+		t.Fatal("expected a redacted stream diagnostic")
+	}
+	if api.only(t).header.Get("Idempotency-Key") != "once" {
+		t.Fatal("stream did not forward the key exactly once")
+	}
+}
+
+func TestSSEStopsAtDoneWithoutATrailingNewline(t *testing.T) {
+	api := newScriptedAPI(t, sse(": heartbeat\r\ndata:  \r\n"+chunk("ok")+"data: [DONE]"))
+	stream, err := api.client(t).Stream(context.Background(), streamInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if parts := drain(stream); len(parts) != 1 || parts[0] != "ok" || stream.Err() != nil || stream.Next() {
+		t.Fatalf("chunks %q, err %v", parts, stream.Err())
+	}
+}
+
+func TestStreamCancellationPreservesPartialOutput(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(chunk("first")))
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := New(Options{APIKey: testKey, BaseURL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, err := client.Stream(ctx, streamInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if !stream.Next() {
+		t.Fatalf("missing first chunk: %v", stream.Err())
+	}
+	cancel()
+	var failure *StreamError
+	if stream.Next() || !errors.Is(stream.Err(), context.Canceled) ||
+		!errors.As(stream.Err(), &failure) || failure.Partial != "first" || !failure.Interrupted {
+		t.Fatalf("unexpected cancellation: %v", stream.Err())
+	}
+}

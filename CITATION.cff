@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this SDK in research, please cite it as follows."
+type: software
+title: SparkRay Go SDK
+authors:
+  - name: SparkRay
+url: https://sparkray.ai
+repository-code: https://github.com/sparkray-ai/sparkray-go
+license: MIT

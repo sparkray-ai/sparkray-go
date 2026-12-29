@@ -20,10 +20,10 @@ verification.
 
 ## Install
 
-There is no tagged release yet, so install from the repository's `main` branch:
+Install the latest tagged version from your Go module.
 
 ```bash
-go get github.com/sparkray-ai/sparkray-go@main
+go get github.com/sparkray-ai/sparkray-go@latest
 ```
 
 Or work from a local clone:
@@ -34,8 +34,6 @@ cd your-module
 go mod edit -replace github.com/sparkray-ai/sparkray-go=../sparkray-go
 go get github.com/sparkray-ai/sparkray-go
 ```
-
-Once a version is tagged, `go get github.com/sparkray-ai/sparkray-go@latest` will pick it up.
 
 Set your key in the environment (keys start with `sk-sr-`; keep them server-side):
 
@@ -53,8 +51,8 @@ go run ./examples/quickstart -model <model-id> -prompt "a lighthouse at dawn" -m
 
 ## 1. Check the connection (free)
 
-`ListModelIDs` reads the model IDs your key can call. It needs no key permission and spends nothing,
-which makes it the cheapest check that the key and the network work.
+`ListModelIDs` reads the model IDs your key can call. It requires no additional permissions
+and lets you verify connectivity without incurring a charge.
 
 ```go
 client, err := sparkray.New(sparkray.Options{}) // reads SPARKRAY_API_KEY

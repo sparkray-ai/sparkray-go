@@ -1531,3 +1531,126 @@ func TestHugePollAfterAndRetryAfterValuesClampWithoutOverflow(t *testing.T) {
 		}
 	}
 }
+
+func TestBaseURLRejectsCredentialsAndQueryWithoutEchoingThem(t *testing.T) {
+	for _, base := range []string{
+		"https://user:" + testKey + "@example.invalid",
+		"https://example.invalid/?key=" + testKey,
+		"https://example.invalid/#" + testKey,
+		"invalid " + testKey,
+	} {
+		_, err := New(Options{APIKey: testKey, BaseURL: base})
+		if err == nil || strings.Contains(err.Error(), testKey) {
+			t.Fatal("expected a configuration error that omits the supplied URL")
+		}
+	}
+}
+
+func TestTaskIDStaysInOneSegmentUnderAProxyPrefix(t *testing.T) {
+	api := newScriptedAPI(t, bare(200, taskJSON))
+	client, err := New(Options{APIKey: testKey, BaseURL: api.server.URL + "/proxy/api/v1///"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetTask(context.Background(), "a/b ?%#"); err != nil {
+		t.Fatal(err)
+	}
+	if got := api.only(t).uri; got != "/proxy/v1/tasks/a%2Fb%20%3F%25%23" {
+		t.Errorf("unexpected task URI %q", got)
+	}
+}
+
+func TestRetryTaskPreservesThePriceAndKeyAcrossThrottleAndGatewayErrors(t *testing.T) {
+	api := newScriptedAPI(t,
+		failed(429, 429, "", map[string]string{"Retry-After": "2"}),
+		bare(502, "bad gateway"),
+		okData(`{"taskId":"new","sourceTaskId":"old","state":"queued"}`),
+	)
+	client := api.client(t)
+	client.rand = func() float64 { return 0.5 }
+	task, err := client.RetryTaskWith(context.Background(), "old", RetryOptions{ExpectedCost: "0.030"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := api.requests()
+	if len(requests) != 3 || !uuidV4.MatchString(task.IdempotencyKey) {
+		t.Fatal("expected three attempts with a generated key")
+	}
+	for _, req := range requests {
+		if req.header.Get("Idempotency-Key") != task.IdempotencyKey || req.body != requests[0].body ||
+			req.json(t)["expectedCost"] != "0.030" || req.path() != "/api/v1/jobs/retry" {
+			t.Fatal("a replay changed the idempotency key, cost or request")
+		}
+	}
+	if len(api.sleeps) != 2 || api.sleeps[0] != 2250*time.Millisecond || api.sleeps[1] != time.Second {
+		t.Errorf("backoff = %v", api.sleeps)
+	}
+}
+
+func TestRetryAfterJitterMustFitTheRemainingDeadline(t *testing.T) {
+	api := newScriptedAPI(t, failed(429, 429, "", map[string]string{"Retry-After": "10"}))
+	client := api.client(t)
+	client.rand = func() float64 { return 1 }
+	ctx, cancel := context.WithTimeout(context.Background(), 11*time.Second)
+	defer cancel()
+	_, err := client.GetBalance(ctx)
+	var refusal *APIError
+	if !errors.As(err, &refusal) || refusal.Status != 429 || refusal.RetryAfter != 10*time.Second {
+		t.Fatalf("lost the rate limit: %v", err)
+	}
+	if api.sleepCount() != 0 || len(api.requests()) != 1 {
+		t.Fatal("a 12.5s jittered delay cannot fit an 11s deadline")
+	}
+}
+
+func TestCancellationDuringCreateBackoffPreventsReplay(t *testing.T) {
+	api := newScriptedAPI(t, v1Failed(503, "api_error", "unavailable", "later"))
+	client := api.client(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client.sleep = func(ctx context.Context, _ time.Duration) error {
+		cancel()
+		return ctx.Err()
+	}
+	_, err := client.CreateTask(ctx, CreateTaskInput{Model: "m"}, "keep")
+	if !errors.Is(err, context.Canceled) || api.only(t).header.Get("Idempotency-Key") != "keep" {
+		t.Fatalf("expected the original cancellation, got %v", err)
+	}
+}
+
+func TestAPIErrorsRedactEchoedAuthorizationInBothDialects(t *testing.T) {
+	api := newScriptedAPI(t,
+		v1Failed(401, "auth", "invalid_key", "denied Bearer "+testKey),
+		bare(403, `{"code":403,"msg":"denied `+testKey+`","request_id":"`+testKey+`"}`),
+		bare(400, "gateway denied "+testKey),
+	)
+	client := api.client(t)
+	_, first := client.GetTask(context.Background(), "t")
+	_, second := client.GetBalance(context.Background())
+	_, third := client.GetTask(context.Background(), "t")
+	for _, err := range []error{first, second, third} {
+		var refusal *APIError
+		if !errors.As(err, &refusal) || !strings.Contains(err.Error(), "denied") || strings.Contains(err.Error(), testKey) {
+			t.Fatal("expected a typed, redacted API error retaining the rejection reason")
+		}
+	}
+}
+
+func TestTransportErrorsRedactHeadersAndPreserveTheirCause(t *testing.T) {
+	cause := errors.New("transport rejected Bearer " + testKey)
+	client, err := New(Options{
+		APIKey:     testKey,
+		MaxRetries: -1,
+		HTTPClient: doerFunc(func(*http.Request) (*http.Response, error) { return nil, cause }),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, readErr := client.GetTask(context.Background(), "t")
+	_, streamErr := client.Stream(context.Background(), streamInput)
+	for _, failure := range []error{readErr, streamErr} {
+		if !errors.Is(failure, cause) || strings.Contains(failure.Error(), testKey) {
+			t.Fatal("transport failure lost its cause or included the key")
+		}
+	}
+}

@@ -704,12 +704,15 @@ func New(opts Options) (*Client, error) {
 	}
 	parsed, err := url.Parse(base)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return nil, fmt.Errorf("sparkray: BaseURL must be an absolute URL, got %q", base)
+		return nil, errors.New("sparkray: BaseURL must be an absolute URL")
+	}
+	if parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(base, "#") {
+		return nil, errors.New("sparkray: BaseURL must not include credentials, a query or a fragment")
 	}
 	// The API key is a bearer credential, and http hands it over in the clear. Loopback is the
 	// exception: that is local development and never touches a network.
 	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopback(parsed.Hostname())) {
-		return nil, fmt.Errorf("sparkray: BaseURL must use HTTPS; HTTP is allowed only for loopback, got %q", base)
+		return nil, errors.New("sparkray: BaseURL must use HTTPS; HTTP is allowed only for loopback")
 	}
 	base = strings.TrimRight(base, "/")
 	base = strings.TrimSuffix(base, "/api/v1")
@@ -1616,7 +1619,7 @@ func (c *Client) putUpload(ctx context.Context, ticket *UploadTicket, body io.Re
 // error message.
 const redactedURLPlaceholder = "<presigned URL redacted>"
 
-// redactedError renders a failure without the URL it failed against, while
+// redactedError displays a failure without sensitive request details while
 // keeping the cause reachable for errors.Is and errors.As.
 type redactedError struct {
 	text  string
@@ -1625,9 +1628,7 @@ type redactedError struct {
 
 func (e *redactedError) Error() string { return e.text }
 
-// Unwrap exposes the cause from below the *url.Error rather than the
-// *url.Error itself, so errors.Is(err, context.DeadlineExceeded) keeps working
-// and the signed URL is gone from the chain.
+// Unwrap preserves errors.Is and errors.As for the original cause.
 func (e *redactedError) Unwrap() error { return e.cause }
 
 // withoutSignedURL strips a presigned URL out of a transport error.
@@ -1842,7 +1843,7 @@ func (c *Client) do(ctx context.Context, spec request) error {
 				return fmt.Errorf("sparkray: %s %s: %w", spec.method, spec.path, ctx.Err())
 			}
 			if !spec.replayable || attempt >= c.maxRetries {
-				return &transportError{method: spec.method, path: spec.path, err: err}
+				return c.transportFailure(spec, err)
 			}
 			if waitErr := c.sleep(ctx, c.backoff(attempt, 0)); waitErr != nil {
 				return waitErr
@@ -1854,8 +1855,12 @@ func (c *Client) do(ctx context.Context, spec request) error {
 		if apiErr != nil {
 			// A server that asks for a longer wait than this call can give gets its answer handed
 			// back at once rather than slept through: see canWaitFor.
-			if spec.replayable && attempt < c.maxRetries && apiErr.Retryable() && c.canWaitFor(ctx, apiErr.RetryAfter) {
-				if waitErr := c.sleep(ctx, c.backoff(attempt, apiErr.RetryAfter)); waitErr != nil {
+			if spec.replayable && attempt < c.maxRetries && apiErr.Retryable() {
+				delay := c.backoff(attempt, apiErr.RetryAfter)
+				if apiErr.RetryAfter > 0 && !c.canWaitFor(ctx, delay) {
+					return apiErr
+				}
+				if waitErr := c.sleep(ctx, delay); waitErr != nil {
 					return waitErr
 				}
 				continue
@@ -1872,7 +1877,7 @@ func (c *Client) do(ctx context.Context, spec request) error {
 		if len(data) == 0 || string(data) == "null" {
 			return &APIError{
 				Status: status, Message: "successful response carried no data",
-				RequestID: requestIDFrom(header, ""), op: spec.op,
+				RequestID: c.redact(requestIDFrom(header, "")), op: spec.op,
 			}
 		}
 		if err := json.Unmarshal(data, spec.out); err != nil {
@@ -1882,13 +1887,30 @@ func (c *Client) do(ctx context.Context, spec request) error {
 	}
 }
 
+// Redact only diagnostic fields. Successful response bodies must remain unchanged.
+func (c *Client) redact(text string) string {
+	if c.apiKey == "" {
+		return text
+	}
+	return strings.ReplaceAll(text, c.apiKey, "[redacted]")
+}
+
+func (c *Client) transportFailure(spec request, cause error) error {
+	// A custom HTTP client may include request headers in a transport error.
+	text := cause.Error()
+	if safe := c.redact(text); safe != text {
+		cause = &redactedError{text: safe, cause: cause}
+	}
+	return &transportError{method: spec.method, path: c.redact(spec.path), err: cause}
+}
+
 // decode turns one response into either an *APIError or the payload to read.
 func (c *Client) decode(spec request, status int, header http.Header, body []byte) (*APIError, json.RawMessage) {
 	retryAfter := parseRetryAfter(header.Get("Retry-After"), c.now())
 	failure := func(code int, message, reason, requestID string) *APIError {
 		return &APIError{
-			Status: status, Code: code, Message: message, Reason: reason,
-			RequestID: requestIDFrom(header, requestID), RetryAfter: retryAfter, op: spec.op,
+			Status: status, Code: code, Message: c.redact(message), Reason: c.redact(reason),
+			RequestID: c.redact(requestIDFrom(header, requestID)), RetryAfter: retryAfter, op: spec.op,
 		}
 	}
 	unified := func() *APIError {
@@ -1897,7 +1919,7 @@ func (c *Client) decode(spec request, status int, header http.Header, body []byt
 			return nil
 		}
 		apiErr := failure(0, parsed.Error.Message, "", "")
-		apiErr.Type, apiErr.ErrorCode = parsed.Error.Type, parsed.Error.Code
+		apiErr.Type, apiErr.ErrorCode = c.redact(parsed.Error.Type), c.redact(parsed.Error.Code)
 		return apiErr
 	}
 
@@ -2014,7 +2036,7 @@ func (c *Client) backoff(attempt int, retryAfter time.Duration) time.Duration {
 	return min(c.jitter(delay), maxRetryDelay)
 }
 
-// canWaitFor reports whether a retry that honours the server's Retry-After fits
+// canWaitFor reports whether a Retry-After delay, including its positive jitter, fits
 // this call: not when the server asks for more than a minute, or for more than
 // the context has left. Then the server's own answer is returned at once.
 func (c *Client) canWaitFor(ctx context.Context, retryAfter time.Duration) bool {
