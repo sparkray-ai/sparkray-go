@@ -23,7 +23,8 @@
 - A create or a wait in `Run` that ends without a server answer (the context ended, the network failed)
   returns the `*CreateError` or `*WaitError` wrapping the cause: compare with `errors.Is`, not `==`. A
   refusal is still an `*APIError`, also in a type assertion or type switch.
-- The message of these errors says how to recover when a task exists or may exist.
+- The message of these errors says how to recover when a task exists or may exist, and that a failed
+  rewrite needs a new key.
 
 ### Fixed
 

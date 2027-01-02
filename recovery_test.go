@@ -575,6 +575,10 @@ func TestAFailedRewriteReportsItsKeyAndWhetherItMayBeCharged(t *testing.T) {
 			if advised := strings.Contains(text, "may have been charged") && strings.Contains(text, failure.IdempotencyKey); advised != tc.unknown {
 				t.Errorf("text = %q", text)
 			}
+			// The server keeps the key of a failed rewrite, so the same key would only give a 409.
+			if advised := strings.Contains(text, "send the request again with a new key"); advised != (tc.name == "failed and refunded") {
+				t.Errorf("text = %q", text)
+			}
 		})
 	}
 }

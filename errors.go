@@ -393,6 +393,9 @@ func (e *CreateError) Error() string {
 	case e.rewrite && e.OutcomeUnknown:
 		return fmt.Sprintf("%v; the rewrite may have been charged: send the identical request again with idempotency key %q to get its result without paying again; a 409 means it is still running or failed without a charge, so if that lasts longer than a minute use a new key",
 			e.Err, e.IdempotencyKey)
+	case e.rewrite && e.rewriteFailed():
+		return fmt.Sprintf("%v; the rewrite failed without a charge, and its idempotency key only gives a 409 from now on: back off, then send the request again with a new key",
+			e.Err)
 	case e.TaskID != "":
 		return fmt.Sprintf("%v; task %s was created and is billed normally: read it with this ID, do not resubmit",
 			e.Err, e.TaskID)
@@ -405,6 +408,12 @@ func (e *CreateError) Error() string {
 			e.Err, same, e.IdempotencyKey)
 	}
 	return e.Err.Error()
+}
+
+// rewriteFailed reports the server's answer that the rewrite failed for good.
+func (e *CreateError) rewriteFailed() bool {
+	refusal, ok := e.Err.(*APIError)
+	return ok && refusal.Reason == reasonEnhancementFailed
 }
 
 // Unwrap returns the cause.
