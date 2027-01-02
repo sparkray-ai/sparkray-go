@@ -2,6 +2,7 @@ package sparkray
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -98,7 +99,8 @@ func checkQuote(quote *Quote, maxCostUSD string, ceiling int64, hasCeiling bool)
 // (ErrQuoteUnusable), or when its worst case is above opts.MaxCostUSD
 // (ErrBudgetExceeded). When the price rises between quote and create, the
 // server refuses with ErrPriceChanged and nothing is created; quote again and
-// decide again.
+// decide again. A create that fails after it was sent is a *CreateError, as for
+// CreateTask.
 func (c *Client) CreateTaskGuarded(ctx context.Context, input CreateTaskInput, opts GuardOptions) (*CreateTaskResult, *Quote, error) {
 	ceiling, hasCeiling, err := parseCeiling(opts.MaxCostUSD)
 	if err != nil {
@@ -133,19 +135,51 @@ type RunOptions struct {
 // WaitForTerminal. It returns the terminal task; a task that ended failed,
 // expired or canceled is returned together with its *TaskFailedError.
 //
-// When the wait runs out the error is *WaitTimeoutError with the task ID: the
-// task keeps running and is billed normally. Poll it again with
-// WaitForTerminal; never call Run again for the same work.
+// Once the task is accepted every error names it. When the wait runs out the
+// error is *WaitTimeoutError; when the context ends or a poll is refused it is
+// *WaitError wrapping the cause. Both carry the task ID and the idempotency
+// key, and the returned Task is then not nil: it holds the ID and what was last
+// known from the create, not a result, so check the error first. The task keeps
+// running and is billed normally. Poll it again with WaitForTerminal; never
+// call Run again for the same work.
+//
+// Before that, a create that fails after it was sent is a *CreateError with the
+// idempotency key that was used.
 func (c *Client) Run(ctx context.Context, input CreateTaskInput, opts RunOptions) (*Task, error) {
-	created, _, err := c.CreateTaskGuarded(ctx, input, GuardOptions{
+	created, quote, err := c.CreateTaskGuarded(ctx, input, GuardOptions{
 		MaxCostUSD: opts.MaxCostUSD, IdempotencyKey: opts.IdempotencyKey,
 	})
 	if err != nil {
 		return nil, err
 	}
-	task, err := c.WaitForTerminal(ctx, created.TaskID, opts.Wait)
-	if err != nil {
-		return nil, err
+	if created.TaskID == "" {
+		expected, _ := CheckQuote(quote, "")
+		return nil, &CreateError{
+			IdempotencyKey: created.IdempotencyKey, ExpectedCost: expected, OutcomeUnknown: true,
+			Err: errors.New("sparkray: the create response carried no task ID"),
+		}
 	}
-	return task, task.Err()
+	task, err := c.WaitForTerminal(ctx, created.TaskID, opts.Wait)
+	if err == nil {
+		err = task.Err()
+		var failed *TaskFailedError
+		if errors.As(err, &failed) {
+			failed.IdempotencyKey = created.IdempotencyKey
+		}
+		return task, err
+	}
+	// The task exists and is billed: whatever ended the wait, hand its ID back.
+	accepted := &Task{
+		TaskID: created.TaskID, Model: created.Model, State: created.State,
+		Cost: created.EstimatedCost, CreatedAt: created.CreatedAt,
+	}
+	var timeout *WaitTimeoutError
+	if errors.As(err, &timeout) {
+		timeout.IdempotencyKey = created.IdempotencyKey
+		if timeout.LastState != "" {
+			accepted.State = timeout.LastState
+		}
+		return accepted, err
+	}
+	return accepted, &WaitError{TaskID: created.TaskID, IdempotencyKey: created.IdempotencyKey, Err: err}
 }

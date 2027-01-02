@@ -9,8 +9,10 @@ import (
 
 // Sentinel errors. Every error this package returns can be tested against
 // them with errors.Is; the concrete types (*APIError, *QuoteUnusableError,
-// *BudgetExceededError, *WaitTimeoutError, *TaskFailedError, *StreamError)
-// carry the details and are recovered with errors.As.
+// *BudgetExceededError, *CreateError, *WaitError, *WaitTimeoutError,
+// *TaskFailedError, *StreamError) carry the details and are recovered with
+// errors.As. *CreateError and *WaitError wrap the error that caused them, so
+// use errors.Is and errors.As rather than a type assertion.
 //
 // A server error is classified from its HTTP status and machine-readable code
 // first. The stable English messages listed in the API contract are only a
@@ -20,14 +22,22 @@ var (
 	// ErrAuthentication: the API key is missing, malformed, unknown, revoked or
 	// expired, or the account is inactive (HTTP 401).
 	ErrAuthentication = errors.New("sparkray: authentication failed")
-	// ErrPermission: the key may not do this (HTTP 403). ErrModelNotAllowed,
-	// ErrIPNotAllowed and ErrMissingCapability are refinements of it, so a
-	// check for ErrPermission matches all three.
+	// ErrPermission: the request is not permitted (HTTP 403). ErrModelNotAllowed,
+	// ErrIPNotAllowed, ErrModelUnavailable, ErrEmailNotVerified and
+	// ErrMissingCapability are refinements of it, so a check for ErrPermission
+	// matches all of them.
 	ErrPermission = errors.New("sparkray: permission denied")
 	// ErrModelNotAllowed: the key is restricted to other models.
 	ErrModelNotAllowed = fmt.Errorf("%w: model not allowed for this API key", ErrPermission)
 	// ErrIPNotAllowed: the client IP is not on the key's allow list.
 	ErrIPNotAllowed = fmt.Errorf("%w: client IP not allowed for this API key", ErrPermission)
+	// ErrModelUnavailable: the model is not available on this account, whichever
+	// key is used. Changing the key's permissions does not help.
+	ErrModelUnavailable = fmt.Errorf("%w: model not available on this account", ErrPermission)
+	// ErrEmailNotVerified: the account's email address is not verified, which
+	// blocks uploads, file imports and creating API keys. Running models is not
+	// affected, and changing the key's permissions does not help.
+	ErrEmailNotVerified = fmt.Errorf("%w: email address not verified", ErrPermission)
 	// ErrMissingCapability: the key lacks the capability this route needs
 	// (run_models, read_tasks, read_usage, read_balance, read_assets,
 	// manage_assets or purge_tasks). Topping up does not help; use a key that
@@ -85,6 +95,11 @@ const (
 	CodeSpendCapReached = 40202
 	CodeModelNotAllowed = 40301
 	CodeIPNotAllowed    = 40302
+	// CodeModelUnavailable: the account, not the key, cannot use this model.
+	CodeModelUnavailable = 40303
+	// CodeEmailNotVerified: uploads, file imports and key creation need a
+	// verified email address.
+	CodeEmailNotVerified = 40310
 	// CodePriceChanged: the reservation would exceed the expectedCost sent.
 	CodePriceChanged = 40901
 	// CodeQuoteRejected is the former name of CodePriceChanged.
@@ -220,6 +235,15 @@ func (e *APIError) ipNotAllowed() bool {
 	return e.Code == CodeIPNotAllowed || (e.Status == 403 && e.says("IP not allowed"))
 }
 
+// modelUnavailable also reads the message: the unified surface reports this case
+// with the same "forbidden" code as a missing capability.
+func (e *APIError) modelUnavailable() bool {
+	return e.Code == CodeModelUnavailable ||
+		(e.Status == 403 && e.Code == 0 && e.says("isn't available on this account"))
+}
+
+func (e *APIError) emailNotVerified() bool { return e.Code == CodeEmailNotVerified }
+
 // Is classifies the error against the package sentinels.
 func (e *APIError) Is(target error) bool {
 	switch target {
@@ -232,7 +256,12 @@ func (e *APIError) Is(target error) bool {
 	case ErrIPNotAllowed:
 		return e.ipNotAllowed()
 	case ErrMissingCapability:
-		return e.Status == 403 && !e.modelNotAllowed() && !e.ipNotAllowed()
+		return e.Status == 403 && !e.modelNotAllowed() && !e.ipNotAllowed() &&
+			!e.modelUnavailable() && !e.emailNotVerified()
+	case ErrModelUnavailable:
+		return e.modelUnavailable()
+	case ErrEmailNotVerified:
+		return e.emailNotVerified()
 	case ErrInsufficientBalance:
 		return e.Code == CodeInsufficientBalance || e.ErrorCode == "insufficient_balance" ||
 			(e.Status == 402 && e.Code == 0 && e.says("insufficient balance"))
@@ -293,6 +322,75 @@ func (e *BudgetExceededError) Error() string {
 // Is matches ErrBudgetExceeded.
 func (e *BudgetExceededError) Is(target error) bool { return target == ErrBudgetExceeded }
 
+// CreateError is a create that failed after its request was sent: CreateTask,
+// CreateTaskGuarded, Run, RetryTask and RetryTaskWith return it. It carries the
+// Idempotency-Key that was used, including one minted by this package, and
+// wraps the cause, so errors.Is and errors.As reach the *APIError or the
+// context error underneath.
+//
+// When OutcomeUnknown is true the task may exist and be billed. Send the
+// identical request again under IdempotencyKey: the server answers with the
+// original task instead of creating a second one. After CreateTaskGuarded or
+// Run that means CreateTask with the same input, ExpectedCost set to the value
+// here, and this key.
+type CreateError struct {
+	// IdempotencyKey is the key every attempt of this create was sent under.
+	IdempotencyKey string
+	// ExpectedCost is the expectedCost that was sent, empty when there was none.
+	// It is part of the request a key belongs to.
+	ExpectedCost string
+	// TaskID is set when the server accepted the task but its response could not
+	// be read. Poll it with WaitForTerminal; there is nothing to resend.
+	TaskID string
+	// OutcomeUnknown is true when at least one attempt ended without a clear
+	// answer: a timeout, a dropped connection, a canceled context, a 408, a 5xx
+	// or an unreadable success response. It stays true when a later attempt was
+	// refused, because that refusal says nothing about the earlier attempt.
+	OutcomeUnknown bool
+	// Err is the cause.
+	Err error
+}
+
+func (e *CreateError) Error() string {
+	switch {
+	case e.TaskID != "":
+		return fmt.Sprintf("%v; task %s was created and is billed normally: read it with this ID, do not resubmit",
+			e.Err, e.TaskID)
+	case e.OutcomeUnknown:
+		same := "the identical request"
+		if e.ExpectedCost != "" {
+			same += fmt.Sprintf(" (ExpectedCost %q)", e.ExpectedCost)
+		}
+		return fmt.Sprintf("%v; the task may have been created: send %s again with idempotency key %q to get the original task back without paying twice",
+			e.Err, same, e.IdempotencyKey)
+	}
+	return e.Err.Error()
+}
+
+// Unwrap returns the cause.
+func (e *CreateError) Unwrap() error { return e.Err }
+
+// WaitError is returned by Run when the task was created but waiting for it
+// failed: the context ended, or a poll was refused. The task keeps running and
+// is billed normally. Read it later with GetTask or WaitForTerminal; never
+// resubmit. It wraps the cause, so errors.Is(err, context.DeadlineExceeded) and
+// errors.As with *APIError still hold.
+type WaitError struct {
+	TaskID string
+	// IdempotencyKey is the key the task was created under.
+	IdempotencyKey string
+	// Err is the cause.
+	Err error
+}
+
+func (e *WaitError) Error() string {
+	return fmt.Sprintf("sparkray: task %s was created and is billed normally; read the result with this ID, do not resubmit: %v",
+		e.TaskID, e.Err)
+}
+
+// Unwrap returns the cause.
+func (e *WaitError) Unwrap() error { return e.Err }
+
 // WaitTimeoutError means a local polling deadline elapsed. It is not evidence
 // that the task failed: the task keeps running and is billed normally, so keep
 // TaskID and resume polling later instead of submitting the work twice.
@@ -300,6 +398,8 @@ type WaitTimeoutError struct {
 	TaskID    string
 	Timeout   time.Duration
 	LastState string
+	// IdempotencyKey is the key the task was created under. Only Run sets it.
+	IdempotencyKey string
 }
 
 func (e *WaitTimeoutError) Error() string {
@@ -318,6 +418,8 @@ func (e *WaitTimeoutError) Is(target error) bool { return target == ErrWaitTimeo
 // TaskFailedError reports a task that ended failed, expired or canceled.
 type TaskFailedError struct {
 	Task *Task
+	// IdempotencyKey is the key the task was created under. Only Run sets it.
+	IdempotencyKey string
 }
 
 func (e *TaskFailedError) Error() string {

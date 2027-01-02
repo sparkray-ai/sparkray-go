@@ -12,6 +12,7 @@ import (
 func TestErrorClassificationCoversBothDialects(t *testing.T) {
 	all := []error{
 		ErrAuthentication, ErrPermission, ErrModelNotAllowed, ErrIPNotAllowed, ErrMissingCapability,
+		ErrModelUnavailable, ErrEmailNotVerified,
 		ErrInsufficientBalance, ErrSpendCapExceeded, ErrPriceChanged, ErrIdempotencyConflict,
 		ErrRateLimited, ErrConcurrencyLimit, ErrNotFound, ErrPricingUnavailable,
 	}
@@ -29,6 +30,12 @@ func TestErrorClassificationCoversBothDialects(t *testing.T) {
 		{"v1 model message", &APIError{Status: 403, ErrorCode: "task_creation_failed", Message: "model not allowed for this API key"}, []error{ErrPermission, ErrModelNotAllowed}},
 		{"job 40302", &APIError{Status: 403, Code: 40302}, []error{ErrPermission, ErrIPNotAllowed}},
 		{"v1 IP message", &APIError{Status: 403, ErrorCode: "forbidden", Message: "client IP not allowed for this key"}, []error{ErrPermission, ErrIPNotAllowed}},
+		{"v1 IP message as sent", &APIError{Status: 403, ErrorCode: "forbidden", Message: "client IP not allowed for this API key"}, []error{ErrPermission, ErrIPNotAllowed}},
+		{"v1 capability message as sent", &APIError{Status: 403, ErrorCode: "forbidden", Message: "operation not available to this API key"}, []error{ErrPermission, ErrMissingCapability}},
+		{"job 40303", &APIError{Status: 403, Code: 40303}, []error{ErrPermission, ErrModelUnavailable}},
+		{"v1 model unavailable message", &APIError{Status: 403, ErrorCode: "forbidden", Message: "This model isn't available on this account."}, []error{ErrPermission, ErrModelUnavailable}},
+		{"job 40310", &APIError{Status: 403, Code: 40310, Message: "Please verify your email address before uploading files."}, []error{ErrPermission, ErrEmailNotVerified}},
+		{"v1 balance as sent", &APIError{Status: 402, ErrorCode: "insufficient_balance", Message: "Your balance is too low for this request."}, []error{ErrInsufficientBalance}},
 		{"job 40201", &APIError{Status: 402, Code: 40201}, []error{ErrInsufficientBalance}},
 		{"v1 insufficient message", &APIError{Status: 402, ErrorCode: "task_creation_failed", Message: "insufficient balance"}, []error{ErrInsufficientBalance}},
 		{"v1 insufficient_balance", &APIError{Status: 402, ErrorCode: "insufficient_balance"}, []error{ErrInsufficientBalance}},

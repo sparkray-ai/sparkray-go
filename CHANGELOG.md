@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `*WaitError` (`TaskID`, `IdempotencyKey`, wraps the cause): `Run` returns it when the task was created
+  but the wait failed, for example because the context ended or the key may not read tasks.
+- `*CreateError` (`IdempotencyKey`, `ExpectedCost`, `TaskID`, `OutcomeUnknown`, wraps the cause):
+  `CreateTask`, `CreateTaskGuarded`, `Run`, `RetryTask` and `RetryTaskWith` return it for every failure
+  after the request was sent. `OutcomeUnknown` says the task may exist; resending the identical request
+  under the same key returns it instead of paying twice.
+- `IdempotencyKey` on `*WaitTimeoutError` and `*TaskFailedError`, set by `Run`.
+- `ErrModelUnavailable` (`CodeModelUnavailable`, 40303) and `ErrEmailNotVerified`
+  (`CodeEmailNotVerified`, 40310), both refinements of `ErrPermission`.
+
+### Changed
+
+- When the wait fails, `Run` returns a non-nil `*Task` holding the ID next to the error. It is not a
+  result; check the error first, as before.
+- Failures of a create are wrapped. `errors.Is` and `errors.As` work as before; a direct type assertion
+  such as `err.(*APIError)` on a create no longer matches.
+
+### Fixed
+
+- `Run` no longer drops the ID of a paid task when the context ends or a poll is refused.
+- An unverified email address and a model that is not available on the account no longer match
+  `ErrMissingCapability`, which pointed at the key's permissions.
+- `CreateTask` and `RetryTask` read the task ID from `X-SparkRay-Task-Id` when a success body lacks it.
+
 ## 0.2.1 — 2026-12-26
 
 ### Added

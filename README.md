@@ -102,18 +102,29 @@ more) if the price went up in between.
 
 ```go
 task, err := client.Run(ctx, request, sparkray.RunOptions{MaxCostUSD: "0.10"})
-var timeout *sparkray.WaitTimeoutError
+var create *sparkray.CreateError
 switch {
-case errors.As(err, &timeout):
-	// The task is still running and billed normally. Keep the ID and poll later
-	// with client.WaitForTerminal; never resubmit.
-	log.Println("still running:", timeout.TaskID)
+case errors.As(err, &create) && create.OutcomeUnknown && create.TaskID == "":
+	// The create got no clear answer, so the task may exist. Save these two values, then call
+	// client.CreateTask with the same input, this ExpectedCost and this key: you get the
+	// original task back and do not pay twice.
+	log.Println("unclear:", create.IdempotencyKey, create.ExpectedCost)
 	return err
 case err != nil:
-	return err // includes *sparkray.TaskFailedError, with the task record in task
+	if task != nil {
+		// The task was created. Unless it ended (*sparkray.TaskFailedError) it is still running
+		// and billed normally: keep the ID, poll later with client.WaitForTerminal, never resubmit.
+		log.Println("task:", task.TaskID)
+	}
+	return err
 }
 log.Println(task.TaskID, task.State, "charged", task.Cost)
 ```
+
+Once the task is accepted, every error from `Run` comes with its ID, also when your context's deadline
+passes or the key may not read tasks. `*WaitError` and `*WaitTimeoutError` carry `TaskID` and
+`IdempotencyKey`, and the returned `task` then holds the ID rather than a result.
+`errors.Is(err, context.DeadlineExceeded)` and `errors.As` with `*APIError` work through the wrapper.
 
 To split the steps yourself, use `CreateTaskGuarded` (quote → check → create) and then
 `WaitForTerminal`. `CreateTask` creates without a quote; it is the plain paid call.
@@ -162,6 +173,8 @@ if errors.As(err, &apiErr) {
 switch {
 case errors.Is(err, sparkray.ErrInsufficientBalance):
 	// top up, then try again
+case errors.Is(err, sparkray.ErrEmailNotVerified):
+	// verify the account's email address; uploads, imports and new keys need it
 case errors.Is(err, sparkray.ErrMissingCapability):
 	// this key lacks the permission for the route; topping up does not help
 case errors.Is(err, sparkray.ErrPriceChanged):
@@ -174,7 +187,9 @@ case errors.Is(err, sparkray.ErrConcurrencyLimit):
 | Sentinel | When |
 | --- | --- |
 | `ErrAuthentication` | 401: missing, unknown, revoked or expired key |
-| `ErrPermission` (`ErrModelNotAllowed`, `ErrIPNotAllowed`, `ErrMissingCapability`) | 403 |
+| `ErrPermission` | any 403; the five below refine it |
+| `ErrMissingCapability`, `ErrModelNotAllowed`, `ErrIPNotAllowed` | the key: its permissions, model list or IP allow list |
+| `ErrModelUnavailable`, `ErrEmailNotVerified` | the account: changing the key does not help |
 | `ErrInsufficientBalance`, `ErrSpendCapExceeded` | 402 |
 | `ErrPriceChanged` | 409: the reservation would exceed `expectedCost`; nothing was created |
 | `ErrIdempotencyConflict` | 409: the key was used for a different request |
@@ -183,6 +198,8 @@ case errors.Is(err, sparkray.ErrConcurrencyLimit):
 | `ErrPricingUnavailable` | 503 on a quote or create |
 | `ErrQuoteUnusable`, `ErrBudgetExceeded` | client-side spend guard; nothing was sent to create |
 | `ErrWaitTimeout` | local wait ran out (`*WaitTimeoutError` carries `TaskID`) |
+| `*WaitError` (wraps the cause) | `Run` created the task but could not follow it; carries `TaskID` |
+| `*CreateError` (wraps the cause) | a create failed after it was sent; carries `IdempotencyKey` and `OutcomeUnknown` |
 | `ErrTaskFailed` | task ended failed, expired or canceled (`*TaskFailedError`) |
 | `ErrStreamFailed`, `ErrStreamInterrupted` | streaming (`*StreamError`) |
 
@@ -193,9 +210,11 @@ instead of slept through. 402, 403, 404 and 409 are never retried, and neither i
 tasks". Streams are never retried: a retry would be a second paid request.
 
 Every create and retry carries an `Idempotency-Key`. Leave the argument empty and a UUID is minted
-per call and reused for that call's own retries, so a timeout never creates a second task. Pass your
-own key (`sparkray.NewIdempotencyKey`) when you need to repeat a create after a crash; a changed
-request always needs a new key.
+per call and reused for that call's own retries, so a timeout never creates a second task. When the
+call fails anyway, `*CreateError` hands that key back. If its `OutcomeUnknown` is true, resend the
+identical request, `ExpectedCost` included, under the same key. Pass your own key
+(`sparkray.NewIdempotencyKey`) when you need to repeat a create after a crash; a changed request
+always needs a new key.
 
 ## 6. Webhooks
 
@@ -305,9 +324,10 @@ for task, err := range client.Tasks(ctx, sparkray.ListTasksOptions{State: "succe
 | `SPARKRAY_API_KEY is required` | the variable is not set in the process environment |
 | `ErrAuthentication` | the key is wrong, revoked or expired |
 | `ErrMissingCapability` on balance, usage, history or purge | the key lacks `read_balance`, `read_usage`, `read_tasks` or `purge_tasks` |
+| `ErrEmailNotVerified` on an upload or import | the account's email address is not verified |
 | `ErrQuoteUnusable` | the quote carried no positive price; nothing was created |
 | `ErrPricingUnavailable` | pricing is temporarily unavailable; retry later |
-| `*WaitTimeoutError` | the task is still running; poll it again with its `TaskID` |
+| `*WaitTimeoutError`, `*WaitError` | the task is still running; poll it again with its `TaskID` |
 | `ErrNotFound` for a task you know exists | it was created with a different key |
 
 Include `APIError.RequestID` when you contact support.

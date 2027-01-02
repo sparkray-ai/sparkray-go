@@ -951,6 +951,10 @@ func resolveIdempotencyKey(given string, limit int) (string, error) {
 // never creates a second task: the server answers a repeated key with the
 // original task. The same key with a different request is
 // ErrIdempotencyConflict; a changed request needs a new key.
+//
+// A create that fails after it was sent is a *CreateError wrapping the cause.
+// It carries the key that was used, and OutcomeUnknown tells whether the task
+// may exist anyway.
 func (c *Client) CreateTask(ctx context.Context, input CreateTaskInput, idempotencyKey string) (*CreateTaskResult, error) {
 	if strings.TrimSpace(input.Model) == "" {
 		return nil, errors.New("sparkray: input.Model is required")
@@ -965,24 +969,44 @@ func (c *Client) CreateTask(ctx context.Context, input CreateTaskInput, idempote
 		return nil, err
 	}
 	out := &CreateTaskResult{}
-	if err := c.do(ctx, request{
+	if err := c.submit(ctx, request{
 		method:  http.MethodPost,
 		path:    "/v1/tasks",
 		dialect: unifiedSurface,
 		body:    input.wire(),
-		headers: map[string]string{"Idempotency-Key": key},
-		// Safe to resend: the server folds a repeated key back onto the original task.
-		replayable: true,
-		out:        out,
-		op:         opCreate,
-	}); err != nil {
+		out:     out,
+	}, key, input.ExpectedCost, out); err != nil {
 		return nil, err
 	}
-	if out.TaskID == "" {
-		out.TaskID = out.ID
-	}
-	out.IdempotencyKey = key
 	return out, nil
+}
+
+// submit sends one paid create under its idempotency key and completes
+// accepted, which is part of spec.out. Every failure comes back as a
+// *CreateError.
+func (c *Client) submit(ctx context.Context, spec request, key, expectedCost string, accepted *CreateTaskResult) error {
+	var header http.Header
+	outcome := &createOutcome{}
+	spec.headers = map[string]string{"Idempotency-Key": key}
+	// Safe to resend: the server folds a repeated key back onto the original task.
+	spec.replayable = true
+	spec.op = opCreate
+	spec.respHeader = &header
+	spec.outcome = outcome
+	if err := c.do(ctx, spec); err != nil {
+		return &CreateError{
+			IdempotencyKey: key, ExpectedCost: expectedCost,
+			TaskID: c.redact(outcome.taskID), OutcomeUnknown: outcome.unknown, Err: err,
+		}
+	}
+	if accepted.TaskID == "" {
+		accepted.TaskID = accepted.ID
+	}
+	if accepted.TaskID == "" {
+		accepted.TaskID = c.redact(header.Get(headerTaskID))
+	}
+	accepted.IdempotencyKey = key
+	return nil
 }
 
 // GetTask reads one task created by this API key (GET /v1/tasks/{taskId}). An
@@ -1216,7 +1240,8 @@ func (c *Client) RetryTask(ctx context.Context, taskID, idempotencyKey string) (
 
 // RetryTaskWith is RetryTask with an optional expectedCost guard. A source
 // that cannot be retried is a 409 with Reason ReasonRetryUnavailable or
-// ReasonRetryInBatch.
+// ReasonRetryInBatch. As with CreateTask, a failure after the request was sent
+// is a *CreateError.
 func (c *Client) RetryTaskWith(ctx context.Context, taskID string, opts RetryOptions) (*RetryTaskResult, error) {
 	id, err := requireID(taskID, "taskID")
 	if err != nil {
@@ -1236,18 +1261,14 @@ func (c *Client) RetryTaskWith(ctx context.Context, taskID string, opts RetryOpt
 		body["expectedCost"] = opts.ExpectedCost
 	}
 	out := &RetryTaskResult{}
-	if err := c.do(ctx, request{
-		method:     http.MethodPost,
-		path:       "/api/v1/jobs/retry",
-		body:       body,
-		headers:    map[string]string{"Idempotency-Key": key},
-		replayable: true,
-		out:        out,
-		op:         opCreate,
-	}); err != nil {
+	if err := c.submit(ctx, request{
+		method: http.MethodPost,
+		path:   "/api/v1/jobs/retry",
+		body:   body,
+		out:    out,
+	}, key, opts.ExpectedCost, &out.CreateTaskResult); err != nil {
 		return nil, err
 	}
-	out.IdempotencyKey = key
 	return out, nil
 }
 
@@ -1831,6 +1852,46 @@ type request struct {
 	// op marks calls whose errors are classified differently (a 503 on a
 	// quote means pricing is unavailable).
 	op operation
+	// outcome, set on creates, collects what the attempts say about the task.
+	outcome *createOutcome
+}
+
+// headerTaskID names the task of a create. On a refusal the server may have set
+// it for a task it then rejected, so only read it from a 2xx.
+const headerTaskID = "X-SparkRay-Task-Id"
+
+// createOutcome is what the attempts of one create leave behind.
+type createOutcome struct {
+	// unknown: some attempt may have created the task without telling us.
+	unknown bool
+	// taskID was read from a success whose body could not be used.
+	taskID string
+}
+
+// unanswered records an attempt that was sent and never answered.
+func (o *createOutcome) unanswered() {
+	if o != nil {
+		o.unknown = true
+	}
+}
+
+// answered records an answer that did not yield an accepted task.
+func (o *createOutcome) answered(status, code int, header http.Header) {
+	if o == nil {
+		return
+	}
+	if status/100 == 2 && code != 0 {
+		// An envelope may report a refusal under HTTP 2xx; its code carries the class (40201 -> 402).
+		for status = code; status >= 1000; {
+			status /= 10
+		}
+	}
+	switch {
+	case status/100 == 2:
+		o.unknown, o.taskID = true, header.Get(headerTaskID)
+	case status == http.StatusRequestTimeout, status >= 500:
+		o.unknown = true
+	}
 }
 
 // do performs a request, decodes the response of either dialect and retries
@@ -1853,6 +1914,7 @@ func (c *Client) do(ctx context.Context, spec request) error {
 
 		apiErr, data := c.decode(spec, status, header, body)
 		if apiErr != nil {
+			spec.outcome.answered(status, apiErr.Code, header)
 			// A server that asks for a longer wait than this call can give gets its answer handed
 			// back at once rather than slept through: see canWaitFor.
 			if spec.replayable && attempt < c.maxRetries && apiErr.Retryable() {
@@ -1875,12 +1937,14 @@ func (c *Client) do(ctx context.Context, spec request) error {
 			return nil
 		}
 		if len(data) == 0 || string(data) == "null" {
+			spec.outcome.answered(status, 0, header)
 			return &APIError{
 				Status: status, Message: "successful response carried no data",
 				RequestID: c.redact(requestIDFrom(header, "")), op: spec.op,
 			}
 		}
 		if err := json.Unmarshal(data, spec.out); err != nil {
+			spec.outcome.answered(status, 0, header)
 			return fmt.Errorf("sparkray: decoding the %s response: %w", spec.path, err)
 		}
 		return nil
@@ -1997,13 +2061,21 @@ func (c *Client) newRequest(ctx context.Context, spec request) (*http.Request, e
 }
 
 // attempt performs exactly one HTTP round trip under its own deadline.
-func (c *Client) attempt(ctx context.Context, spec request) (int, http.Header, []byte, error) {
+func (c *Client) attempt(ctx context.Context, spec request) (_ int, _ http.Header, _ []byte, err error) {
 	ctx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
 
 	req, err := c.newRequest(ctx, spec)
 	if err != nil {
 		return 0, nil, nil, err
+	}
+	if ctx.Err() == nil {
+		// From here on a failure no longer proves that the server never saw the request.
+		defer func() {
+			if err != nil {
+				spec.outcome.unanswered()
+			}
+		}()
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
