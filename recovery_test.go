@@ -344,6 +344,20 @@ func TestAnAcceptedTaskIDIsReadFromTheHeaderWhenTheBodyLacksIt(t *testing.T) {
 	if err != nil || result.TaskID != "sr_header" || result.IdempotencyKey != "k" {
 		t.Errorf("result %+v, err %v", result, err)
 	}
+
+	blank := bare(202, `{"taskId":" \n","state":"queued"}`)
+	if result, err = newScriptedAPI(t, blank).client(t).CreateTask(context.Background(), CreateTaskInput{Model: "m"}, "k"); err != nil || result.TaskID != "" {
+		t.Errorf("a blank ID was kept: %+v, err %v", result, err)
+	}
+	blank.header = answer.header
+	if result, err = newScriptedAPI(t, blank).client(t).CreateTask(context.Background(), CreateTaskInput{Model: "m"}, "k"); err != nil || result.TaskID != "sr_header" {
+		t.Errorf("result %+v, err %v", result, err)
+	}
+	_, err = newScriptedAPI(t, okData(`{"amountUsd":"0.05"}`), bare(202, `{"taskId":" "}`)).client(t).Run(context.Background(), guardInput, RunOptions{IdempotencyKey: "k"})
+	var failure *CreateError
+	if !errors.As(err, &failure) || !failure.OutcomeUnknown || failure.IdempotencyKey != "k" {
+		t.Errorf("Run with a blank ID: err = %#v", err)
+	}
 }
 
 func TestAFailedRetryReportsItsKey(t *testing.T) {
@@ -455,5 +469,136 @@ func TestConcurrentCreatesDoNotShareTheirDetails(t *testing.T) {
 	var create *CreateError
 	if errors.As(shared, &create) || shared.Error() != "sparkray: stop, HTTP 429" {
 		t.Errorf("the shared error was changed: %v", shared)
+	}
+}
+
+// rewriteService answers like the server: a key with a finished rewrite returns it, whatever the
+// prompt, and a key whose rewrite is running or failed is a 409. Only a finished rewrite is charged.
+type rewriteService struct {
+	mu      sync.Mutex
+	states  map[string]string
+	charges int
+}
+
+func (s *rewriteService) serve(t *testing.T, lose bool) *httptest.Server {
+	t.Helper()
+	s.states = map[string]string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		key, replayed := r.Header.Get("Idempotency-Key"), false
+		switch s.states[key] {
+		case "":
+			s.states[key], s.charges = "succeeded", s.charges+1
+			if lose {
+				panic(http.ErrAbortHandler)
+			}
+		case "succeeded":
+			replayed = true
+		default:
+			w.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(w, `{"code":409,"msg":"request does not match the saved operation","data":{"reason":"CONFLICT"}}`)
+			return
+		}
+		fmt.Fprintf(w, `{"code":200,"msg":"success","data":{"prompt":"Autumn rain","costUsd":"0.000100","settled":true,"taskId":"sr_1","replayed":%t}}`, replayed)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestALostRewriteIsFetchedUnderItsKeyWithoutPayingAgain(t *testing.T) {
+	service := &rewriteService{}
+	server := service.serve(t, true)
+	client, err := New(Options{APIKey: testKey, BaseURL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := EnhancePromptInput{Prompt: "rain"}
+	_, err = client.EnhancePrompt(context.Background(), input)
+	var failure *CreateError
+	if !errors.As(err, &failure) || !failure.OutcomeUnknown || failure.IdempotencyKey == "" {
+		t.Fatalf("err = %T %v", err, err)
+	}
+	input.IdempotencyKey = failure.IdempotencyKey
+	result, err := client.EnhancePrompt(context.Background(), input)
+	if err != nil || !result.Replayed || result.Prompt != "Autumn rain" || service.charges != 1 {
+		t.Fatalf("result %+v, err %v, %d charges", result, err, service.charges)
+	}
+}
+
+func TestAFailedRewriteReportsItsKeyAndWhetherItMayBeCharged(t *testing.T) {
+	refusal := func(status, code int, reason string) scripted {
+		return failed(status, code, fmt.Sprintf(`{"reason":%q}`, reason), nil)
+	}
+	page := func(status int) scripted {
+		// No task header belongs to a rewrite; one that turns up must not be taken for a task to poll.
+		return scripted{status: status, body: "<html>gateway</html>", header: map[string]string{"X-SparkRay-Task-Id": "sr_x"}}
+	}
+	cases := []struct {
+		name    string
+		answer  scripted
+		unknown bool
+	}{
+		{"balance", failed(402, CodeInsufficientBalance, "", nil), false},
+		{"refused content", refusal(400, 400, "CONTENT_REJECTED"), false},
+		{"rate limit", failed(429, 429, "", nil), false},
+		{"failed and refunded", refusal(503, 50302, "ENHANCEMENT_FAILED"), false},
+		{"never started", refusal(503, 503, "ENHANCEMENT_UNAVAILABLE"), false},
+		{"not settled", failed(503, 503, "", nil), true},
+		{"key in use", refusal(409, 409, "CONFLICT"), true},
+		{"408", failed(408, 408, "", nil), true},
+		{"gateway page", page(502), true},
+		{"2xx page", page(200), true},
+		{"2xx without data", okData("null"), true},
+		{"2xx that does not map", okData(`{"prompt":7}`), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newScriptedAPI(t, tc.answer)
+			_, err := api.client(t).EnhancePrompt(context.Background(), EnhancePromptInput{Prompt: "rain"})
+			var failure *CreateError
+			if !errors.As(err, &failure) || failure.TaskID != "" || failure.OutcomeUnknown != tc.unknown {
+				t.Fatalf("err = %#v", err)
+			}
+			if key := api.only(t).header.Get("Idempotency-Key"); key == "" || key != failure.IdempotencyKey {
+				t.Errorf("sent key %q, reported %q", key, failure.IdempotencyKey)
+			}
+			if _, refused := err.(*APIError); refused != (tc.name != "2xx that does not map") {
+				t.Errorf("err is a %T", err)
+			}
+			text := err.Error()
+			if strings.Contains(text, "the task") {
+				t.Errorf("a rewrite is described as a task: %q", text)
+			}
+			if advised := strings.Contains(text, "may have been charged") && strings.Contains(text, failure.IdempotencyKey); advised != tc.unknown {
+				t.Errorf("text = %q", text)
+			}
+		})
+	}
+}
+
+// deadlineDoer reports how long each request may take, and answers none.
+type deadlineDoer struct{ allowed []time.Duration }
+
+func (d *deadlineDoer) Do(r *http.Request) (*http.Response, error) {
+	end, _ := r.Context().Deadline()
+	d.allowed = append(d.allowed, time.Until(end).Round(time.Second))
+	return nil, errors.New("refused")
+}
+
+func TestARewriteGetsItsOwnDefaultTimeout(t *testing.T) {
+	for configured, want := range map[time.Duration]time.Duration{0: 50 * time.Second, DefaultRequestTimeout: 30 * time.Second} {
+		doer := &deadlineDoer{}
+		client, err := New(Options{APIKey: testKey, HTTPClient: doer, RequestTimeout: configured, MaxRetries: -1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = client.EnhancePrompt(context.Background(), EnhancePromptInput{Prompt: "rain"})
+		_, _ = client.GetTask(context.Background(), "sr_1")
+		if fmt.Sprint(doer.allowed) != fmt.Sprint([]time.Duration{want, 30 * time.Second}) {
+			t.Errorf("RequestTimeout %v: a rewrite and a read get %v", configured, doer.allowed)
+		}
 	}
 }

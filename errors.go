@@ -355,7 +355,8 @@ func (e *BudgetExceededError) Error() string {
 func (e *BudgetExceededError) Is(target error) bool { return target == ErrBudgetExceeded }
 
 // CreateError is what errors.As finds on a create that failed after its request
-// was sent: by CreateTask, CreateTaskGuarded, Run, RetryTask or RetryTaskWith. It
+// was sent: by CreateTask, CreateTaskGuarded, Run, RetryTask or RetryTaskWith. A
+// failed EnhancePrompt has one too; see there for what the key does for it. It
 // carries the Idempotency-Key that was used, including one minted by this
 // package. When the server refused the create, the returned error is the
 // *APIError; without a usable answer it is the *CreateError, which wraps the
@@ -382,10 +383,16 @@ type CreateError struct {
 	OutcomeUnknown bool
 	// Err is the cause.
 	Err error
+
+	// rewrite marks a failure of EnhancePrompt, which has no task to speak of.
+	rewrite bool
 }
 
 func (e *CreateError) Error() string {
 	switch {
+	case e.rewrite && e.OutcomeUnknown:
+		return fmt.Sprintf("%v; the rewrite may have been charged: send the identical request again with idempotency key %q to get its result without paying again; a 409 means it is still running or failed without a charge, so if that lasts longer than a minute use a new key",
+			e.Err, e.IdempotencyKey)
 	case e.TaskID != "":
 		return fmt.Sprintf("%v; task %s was created and is billed normally: read it with this ID, do not resubmit",
 			e.Err, e.TaskID)

@@ -265,7 +265,10 @@ Use `GetAssetsUsage(ctx)` for quota and
 Pass `NextCursor` back as `Cursor`. Read ordered reference URIs with `GetAssetEntity(ctx, id)`.
 For a paid rewrite call `EnhancePrompt(ctx, sparkray.EnhancePromptInput{Prompt: prompt, TaskType: "text-to-image"})`.
 Before rewriting, check `GET /console/v1/catalog/prompt-enhance` and approve the current
-`maxCostUsd` reservation. Generation is a separate paid request.
+`maxCostUsd` reservation. Generation is a separate paid request. When a rewrite fails with a
+`*CreateError` whose `OutcomeUnknown` is true, it may have been charged: send the identical request with
+`IdempotencyKey` set to the key from the error, and a finished rewrite comes back at no extra cost. A 409
+means it is still running or failed; a failed rewrite is not charged, and needs a new key.
 
 **Streaming text.** `Stream` runs a text model and reads chat-completion chunks; an error event or an
 end without `[DONE]` becomes a `*StreamError` carrying the partial text and the task ID.

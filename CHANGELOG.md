@@ -9,7 +9,8 @@
 - `*CreateError` (`IdempotencyKey`, `ExpectedCost`, `TaskID`, `OutcomeUnknown`): `errors.As` finds it on
   every failure of `CreateTask`, `CreateTaskGuarded`, `Run`, `RetryTask` and `RetryTaskWith` after the
   request was sent. `OutcomeUnknown` says the task may exist; resending the identical request under the
-  same key returns it instead of paying twice.
+  same key returns it instead of paying twice. `EnhancePrompt` failures carry it too, so a rewrite that may
+  have been charged can be fetched under its key instead of paid again.
 - `IdempotencyKey` on `*WaitTimeoutError` and `*TaskFailedError`, set by `Run`. Composite literals of
   these two types without field names, such as `TaskFailedError{t}`, no longer compile; name the fields.
 - `ErrModelUnavailable` (`CodeModelUnavailable`, 40303) and `ErrEmailNotVerified`
@@ -17,6 +18,8 @@
 
 ### Changed
 
+- `EnhancePrompt` gets 50 seconds by default (`DefaultEnhanceTimeout`) instead of 30, because the server
+  can work on a rewrite for 40. `Options.RequestTimeout` still applies when set.
 - A create or a wait in `Run` that ends without a server answer (the context ended, the network failed)
   returns the `*CreateError` or `*WaitError` wrapping the cause: compare with `errors.Is`, not `==`. A
   refusal is still an `*APIError`, also in a type assertion or type switch.
@@ -27,7 +30,8 @@
 - `Run` no longer drops the ID of a paid task when the context ends or a poll is refused.
 - An unverified email address and a model that is not available on the account no longer match
   `ErrMissingCapability`, which pointed at the key's permissions.
-- `CreateTask` and `RetryTask` read the task ID from `X-SparkRay-Task-Id` when a success body lacks it.
+- `CreateTask` and `RetryTask` read the task ID from `X-SparkRay-Task-Id` when a success body lacks it
+  or has only blanks there.
 
 ## 0.2.1 — 2026-12-26
 

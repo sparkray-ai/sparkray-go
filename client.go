@@ -67,6 +67,11 @@ const (
 	// Give the context its own deadline to bound a call including retries.
 	DefaultRequestTimeout = 30 * time.Second
 
+	// DefaultEnhanceTimeout bounds EnhancePrompt when Options.RequestTimeout is
+	// not set. The server rewrites while the call waits and can try for 40
+	// seconds before it gives up; hanging up early loses a result it may charge.
+	DefaultEnhanceTimeout = 50 * time.Second
+
 	// DefaultUploadTimeout bounds the PUT that streams bytes into object
 	// storage. It is far longer than DefaultRequestTimeout because large
 	// media takes a while on an ordinary uplink.
@@ -678,6 +683,7 @@ type Client struct {
 	baseURL           string
 	httpClient        HTTPDoer
 	requestTimeout    time.Duration
+	enhanceTimeout    time.Duration
 	uploadTimeout     time.Duration
 	streamIdleTimeout time.Duration
 	waitTimeout       time.Duration
@@ -722,6 +728,7 @@ func New(opts Options) (*Client, error) {
 		baseURL:           base,
 		httpClient:        opts.HTTPClient,
 		requestTimeout:    opts.RequestTimeout,
+		enhanceTimeout:    opts.RequestTimeout,
 		uploadTimeout:     opts.UploadTimeout,
 		streamIdleTimeout: opts.StreamIdleTimeout,
 		waitTimeout:       opts.WaitTimeout,
@@ -735,6 +742,7 @@ func New(opts Options) (*Client, error) {
 	}
 	if client.requestTimeout <= 0 {
 		client.requestTimeout = DefaultRequestTimeout
+		client.enhanceTimeout = DefaultEnhanceTimeout
 	}
 	if client.uploadTimeout <= 0 {
 		client.uploadTimeout = DefaultUploadTimeout
@@ -994,23 +1002,28 @@ func (c *Client) submit(ctx context.Context, spec request, key, expectedCost str
 	spec.respHeader = &header
 	spec.outcome = outcome
 	if err := c.do(ctx, spec); err != nil {
-		failure := &CreateError{
+		return createFailure(&CreateError{
 			IdempotencyKey: key, ExpectedCost: expectedCost,
 			TaskID: c.redact(outcome.taskID), OutcomeUnknown: outcome.unknown, Err: err,
-		}
-		if refusal, ok := err.(*APIError); ok {
-			return refusal.ofPaidCall(failure)
-		}
-		return failure
+		})
 	}
-	if accepted.TaskID == "" {
-		accepted.TaskID = accepted.ID
+	if strings.TrimSpace(accepted.TaskID) == "" {
+		accepted.TaskID = strings.TrimSpace(accepted.ID)
 	}
 	if accepted.TaskID == "" {
 		accepted.TaskID = c.redact(header.Get(headerTaskID))
 	}
 	accepted.IdempotencyKey = key
 	return nil
+}
+
+// createFailure is the error to return for failure: the refusal itself when the
+// server refused the call, so that a type assertion still finds it.
+func createFailure(failure *CreateError) error {
+	if refusal, ok := failure.Err.(*APIError); ok {
+		return refusal.ofPaidCall(failure)
+	}
+	return failure
 }
 
 // GetTask reads one task created by this API key (GET /v1/tasks/{taskId}). An
@@ -1856,8 +1869,10 @@ type request struct {
 	// op marks calls whose errors are classified differently (a 503 on a
 	// quote means pricing is unavailable).
 	op operation
-	// outcome, set on creates, collects what the attempts say about the task.
+	// outcome, set on paid calls, collects what the attempts say about the task.
 	outcome *createOutcome
+	// timeout bounds one attempt; the client's request timeout when zero.
+	timeout time.Duration
 }
 
 // headerTaskID names the task of a create. On a refusal the server may have set
@@ -1870,7 +1885,16 @@ type createOutcome struct {
 	unknown bool
 	// taskID was read from a success whose body could not be used.
 	taskID string
+	// rewrite: the call is EnhancePrompt, which has its own rules.
+	rewrite bool
 }
+
+// Reasons of a 503 from EnhancePrompt that settle the matter: the rewrite failed
+// and was not charged, or was never started.
+const (
+	reasonEnhancementFailed      = "ENHANCEMENT_FAILED"
+	reasonEnhancementUnavailable = "ENHANCEMENT_UNAVAILABLE"
+)
 
 // unanswered records an attempt that was sent and never answered.
 func (o *createOutcome) unanswered() {
@@ -1879,16 +1903,27 @@ func (o *createOutcome) unanswered() {
 	}
 }
 
-// answered records an answer that did not yield an accepted task.
-func (o *createOutcome) answered(status, code int, header http.Header) {
+// answered records an answer that did not yield a usable result. refusal is nil
+// for a success that could not be read.
+func (o *createOutcome) answered(status int, refusal *APIError, header http.Header) {
 	if o == nil {
 		return
 	}
-	if status/100 == 2 && code != 0 {
+	if status/100 == 2 && refusal != nil && refusal.Code != 0 {
 		// An envelope may report a refusal under HTTP 2xx; its code carries the class (40201 -> 402).
-		for status = code; status >= 1000; {
+		for status = refusal.Code; status >= 1000; {
 			status /= 10
 		}
+	}
+	if o.rewrite {
+		switch {
+		case refusal != nil && (refusal.Reason == reasonEnhancementFailed || refusal.Reason == reasonEnhancementUnavailable):
+		case status/100 == 2, status == http.StatusRequestTimeout, status >= 500,
+			// An earlier request under this key has no result yet. It may still get one, and be charged.
+			status == http.StatusConflict:
+			o.unknown = true
+		}
+		return
 	}
 	switch {
 	case status/100 == 2:
@@ -1918,7 +1953,7 @@ func (c *Client) do(ctx context.Context, spec request) error {
 
 		apiErr, data := c.decode(spec, status, header, body)
 		if apiErr != nil {
-			spec.outcome.answered(status, apiErr.Code, header)
+			spec.outcome.answered(status, apiErr, header)
 			// A server that asks for a longer wait than this call can give gets its answer handed
 			// back at once rather than slept through: see canWaitFor.
 			if spec.replayable && attempt < c.maxRetries && apiErr.Retryable() {
@@ -1941,14 +1976,14 @@ func (c *Client) do(ctx context.Context, spec request) error {
 			return nil
 		}
 		if len(data) == 0 || string(data) == "null" {
-			spec.outcome.answered(status, 0, header)
+			spec.outcome.answered(status, nil, header)
 			return &APIError{
 				Status: status, Message: "successful response carried no data",
 				RequestID: c.redact(requestIDFrom(header, "")), op: spec.op,
 			}
 		}
 		if err := json.Unmarshal(data, spec.out); err != nil {
-			spec.outcome.answered(status, 0, header)
+			spec.outcome.answered(status, nil, header)
 			return fmt.Errorf("sparkray: decoding the %s response: %w", spec.path, err)
 		}
 		return nil
@@ -2066,7 +2101,11 @@ func (c *Client) newRequest(ctx context.Context, spec request) (*http.Request, e
 
 // attempt performs exactly one HTTP round trip under its own deadline.
 func (c *Client) attempt(ctx context.Context, spec request) (_ int, _ http.Header, _ []byte, err error) {
-	ctx, cancel := context.WithTimeout(ctx, c.requestTimeout)
+	timeout := spec.timeout
+	if timeout == 0 {
+		timeout = c.requestTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	req, err := c.newRequest(ctx, spec)

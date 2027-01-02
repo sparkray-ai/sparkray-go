@@ -132,7 +132,18 @@ type EnhancedPrompt struct {
 	Replayed bool   `json:"replayed"`
 }
 
-// EnhancePrompt performs a billable rewrite. Set IdempotencyKey to replay a request.
+// EnhancePrompt performs a billable rewrite and waits for it. It is sent once.
+//
+// A key that already produced a rewrite returns that one with Replayed set, at no
+// extra cost, whatever the new prompt says: use a key for one request only. A
+// rewrite that fails is not charged, and its key stays used (409), so try again
+// with a new one.
+//
+// On a call that failed after it was sent, errors.As finds a *CreateError with the
+// key that was used. Its OutcomeUnknown tells whether the rewrite may have been
+// charged; the identical request under that key then returns it. A 409 means the
+// rewrite is still running or failed without a charge. TaskID and ExpectedCost
+// stay empty.
 func (c *Client) EnhancePrompt(ctx context.Context, input EnhancePromptInput) (*EnhancedPrompt, error) {
 	if strings.TrimSpace(input.Prompt) == "" {
 		return nil, errors.New("sparkray: prompt is required")
@@ -142,8 +153,9 @@ func (c *Client) EnhancePrompt(ctx context.Context, input EnhancePromptInput) (*
 		return nil, err
 	}
 	out := &EnhancedPrompt{}
-	if err := c.do(ctx, request{method: http.MethodPost, path: "/api/v1/prompts/enhance", body: input, headers: map[string]string{"Idempotency-Key": key}, out: out}); err != nil {
-		return nil, err
+	outcome := &createOutcome{rewrite: true}
+	if err := c.do(ctx, request{method: http.MethodPost, path: "/api/v1/prompts/enhance", body: input, headers: map[string]string{"Idempotency-Key": key}, out: out, outcome: outcome, timeout: c.enhanceTimeout}); err != nil {
+		return nil, createFailure(&CreateError{IdempotencyKey: key, OutcomeUnknown: outcome.unknown, Err: err, rewrite: true})
 	}
 	return out, nil
 }
