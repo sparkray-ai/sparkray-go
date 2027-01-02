@@ -103,6 +103,8 @@ more) if the price went up in between.
 ```go
 task, err := client.Run(ctx, request, sparkray.RunOptions{MaxCostUSD: "0.10"})
 var create *sparkray.CreateError
+var wait *sparkray.WaitError
+var timeout *sparkray.WaitTimeoutError
 switch {
 case errors.As(err, &create) && create.OutcomeUnknown && create.TaskID == "":
 	// The create got no clear answer, so the task may exist. Save these two values, then call
@@ -110,21 +112,24 @@ case errors.As(err, &create) && create.OutcomeUnknown && create.TaskID == "":
 	// original task back and do not pay twice.
 	log.Println("unclear:", create.IdempotencyKey, create.ExpectedCost)
 	return err
-case err != nil:
-	if task != nil {
-		// The task was created. Unless it ended (*sparkray.TaskFailedError) it is still running
-		// and billed normally: keep the ID, poll later with client.WaitForTerminal, never resubmit.
-		log.Println("task:", task.TaskID)
-	}
+case errors.As(err, &timeout):
+	// The task is still running and billed normally. Keep the ID and poll later
+	// with client.WaitForTerminal; never resubmit.
+	log.Println("still running:", timeout.TaskID)
 	return err
+case errors.As(err, &wait):
+	log.Println("still running:", wait.TaskID) // the same, after a canceled context or a refused poll
+	return err
+case err != nil:
+	return err // includes *sparkray.TaskFailedError, with the task record in task
 }
 log.Println(task.TaskID, task.State, "charged", task.Cost)
 ```
 
-Once the task is accepted, every error from `Run` comes with its ID, also when your context's deadline
-passes or the key may not read tasks. `*WaitError` and `*WaitTimeoutError` carry `TaskID` and
-`IdempotencyKey`, and the returned `task` then holds the ID rather than a result.
-`errors.Is(err, context.DeadlineExceeded)` and `errors.As` with `*APIError` work through the wrapper.
+Once the task is accepted, every error from `Run` names it, also when your context's deadline passes or
+the key may not read tasks: `*WaitError` and `*WaitTimeoutError` carry `TaskID` and `IdempotencyKey`.
+The returned `task` is nil then. It comes with an error only when the task ended failed, expired or
+canceled. `errors.Is(err, context.DeadlineExceeded)` holds when your deadline ended the wait.
 
 To split the steps yourself, use `CreateTaskGuarded` (quote → check → create) and then
 `WaitForTerminal`. `CreateTask` creates without a quote; it is the plain paid call.
@@ -198,8 +203,8 @@ case errors.Is(err, sparkray.ErrConcurrencyLimit):
 | `ErrPricingUnavailable` | 503 on a quote or create |
 | `ErrQuoteUnusable`, `ErrBudgetExceeded` | client-side spend guard; nothing was sent to create |
 | `ErrWaitTimeout` | local wait ran out (`*WaitTimeoutError` carries `TaskID`) |
-| `*WaitError` (wraps the cause) | `Run` created the task but could not follow it; carries `TaskID` |
-| `*CreateError` (wraps the cause) | a create failed after it was sent; carries `IdempotencyKey` and `OutcomeUnknown` |
+| `*WaitError` (with `errors.As`) | `Run` created the task but could not follow it; carries `TaskID` |
+| `*CreateError` (with `errors.As`) | a create failed after it was sent; carries `IdempotencyKey` and `OutcomeUnknown` |
 | `ErrTaskFailed` | task ended failed, expired or canceled (`*TaskFailedError`) |
 | `ErrStreamFailed`, `ErrStreamInterrupted` | streaming (`*StreamError`) |
 

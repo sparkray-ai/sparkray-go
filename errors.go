@@ -11,8 +11,8 @@ import (
 // them with errors.Is; the concrete types (*APIError, *QuoteUnusableError,
 // *BudgetExceededError, *CreateError, *WaitError, *WaitTimeoutError,
 // *TaskFailedError, *StreamError) carry the details and are recovered with
-// errors.As. *CreateError and *WaitError wrap the error that caused them, so
-// use errors.Is and errors.As rather than a type assertion.
+// errors.As. A call the server refused is always an *APIError itself; on a paid
+// call errors.As also finds its *CreateError or *WaitError.
 //
 // A server error is classified from its HTTP status and machine-readable code
 // first. The stable English messages listed in the API contract are only a
@@ -175,9 +175,41 @@ type APIError struct {
 	RetryAfter time.Duration
 
 	op operation
+	// paid is the *CreateError or *WaitError of the paid call this error ended.
+	// It wraps the same error without this field, so neither leads back here.
+	paid error
 }
 
+// ofPaidCall returns e as the error of a paid call. It is a copy: e itself may
+// be in use elsewhere.
+func (e *APIError) ofPaidCall(details error) *APIError {
+	refusal := *e
+	refusal.paid = details
+	return &refusal
+}
+
+// As lets errors.As find the *CreateError or *WaitError of a refused paid call.
+func (e *APIError) As(target any) bool {
+	switch target := target.(type) {
+	case **CreateError:
+		if details, ok := e.paid.(*CreateError); ok {
+			*target = details
+			return true
+		}
+	case **WaitError:
+		if details, ok := e.paid.(*WaitError); ok {
+			*target = details
+			return true
+		}
+	}
+	return false
+}
+
+// Error is the refusal; on a paid call it also says how to recover.
 func (e *APIError) Error() string {
+	if e.paid != nil {
+		return e.paid.Error()
+	}
 	message := e.Message
 	if message == "" {
 		message = "request failed"
@@ -322,11 +354,12 @@ func (e *BudgetExceededError) Error() string {
 // Is matches ErrBudgetExceeded.
 func (e *BudgetExceededError) Is(target error) bool { return target == ErrBudgetExceeded }
 
-// CreateError is a create that failed after its request was sent: CreateTask,
-// CreateTaskGuarded, Run, RetryTask and RetryTaskWith return it. It carries the
-// Idempotency-Key that was used, including one minted by this package, and
-// wraps the cause, so errors.Is and errors.As reach the *APIError or the
-// context error underneath.
+// CreateError is what errors.As finds on a create that failed after its request
+// was sent: by CreateTask, CreateTaskGuarded, Run, RetryTask or RetryTaskWith. It
+// carries the Idempotency-Key that was used, including one minted by this
+// package. When the server refused the create, the returned error is the
+// *APIError; without a usable answer it is the *CreateError, which wraps the
+// cause, such as the context error.
 //
 // When OutcomeUnknown is true the task may exist and be billed. Send the
 // identical request again under IdempotencyKey: the server answers with the
@@ -370,11 +403,12 @@ func (e *CreateError) Error() string {
 // Unwrap returns the cause.
 func (e *CreateError) Unwrap() error { return e.Err }
 
-// WaitError is returned by Run when the task was created but waiting for it
+// WaitError is what errors.As finds when Run created the task but waiting for it
 // failed: the context ended, or a poll was refused. The task keeps running and
 // is billed normally. Read it later with GetTask or WaitForTerminal; never
-// resubmit. It wraps the cause, so errors.Is(err, context.DeadlineExceeded) and
-// errors.As with *APIError still hold.
+// resubmit. When the server refused the poll, the returned error is the
+// *APIError; otherwise it is the *WaitError, which wraps the cause, so
+// errors.Is(err, context.DeadlineExceeded) still holds.
 type WaitError struct {
 	TaskID string
 	// IdempotencyKey is the key the task was created under.

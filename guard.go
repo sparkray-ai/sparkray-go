@@ -99,8 +99,8 @@ func checkQuote(quote *Quote, maxCostUSD string, ceiling int64, hasCeiling bool)
 // (ErrQuoteUnusable), or when its worst case is above opts.MaxCostUSD
 // (ErrBudgetExceeded). When the price rises between quote and create, the
 // server refuses with ErrPriceChanged and nothing is created; quote again and
-// decide again. A create that fails after it was sent is a *CreateError, as for
-// CreateTask.
+// decide again. On a create that failed after it was sent, errors.As finds a
+// *CreateError, as for CreateTask.
 func (c *Client) CreateTaskGuarded(ctx context.Context, input CreateTaskInput, opts GuardOptions) (*CreateTaskResult, *Quote, error) {
 	ceiling, hasCeiling, err := parseCeiling(opts.MaxCostUSD)
 	if err != nil {
@@ -135,16 +135,16 @@ type RunOptions struct {
 // WaitForTerminal. It returns the terminal task; a task that ended failed,
 // expired or canceled is returned together with its *TaskFailedError.
 //
-// Once the task is accepted every error names it. When the wait runs out the
-// error is *WaitTimeoutError; when the context ends or a poll is refused it is
-// *WaitError wrapping the cause. Both carry the task ID and the idempotency
-// key, and the returned Task is then not nil: it holds the ID and what was last
-// known from the create, not a result, so check the error first. The task keeps
-// running and is billed normally. Poll it again with WaitForTerminal; never
-// call Run again for the same work.
+// That is the only error a task comes with: after any other one the returned
+// Task is nil, and the task may still be running. Once it is accepted every
+// error names it. When the wait runs out the error is *WaitTimeoutError; when
+// the context ends or a poll is refused, errors.As finds a *WaitError. Both
+// carry the task ID and the idempotency key. The task keeps running and is
+// billed normally. Poll it again with WaitForTerminal; never call Run again for
+// the same work.
 //
-// Before that, a create that fails after it was sent is a *CreateError with the
-// idempotency key that was used.
+// On a create that failed after it was sent, errors.As finds a *CreateError with
+// the idempotency key that was used.
 func (c *Client) Run(ctx context.Context, input CreateTaskInput, opts RunOptions) (*Task, error) {
 	created, quote, err := c.CreateTaskGuarded(ctx, input, GuardOptions{
 		MaxCostUSD: opts.MaxCostUSD, IdempotencyKey: opts.IdempotencyKey,
@@ -168,18 +168,16 @@ func (c *Client) Run(ctx context.Context, input CreateTaskInput, opts RunOptions
 		}
 		return task, err
 	}
-	// The task exists and is billed: whatever ended the wait, hand its ID back.
-	accepted := &Task{
-		TaskID: created.TaskID, Model: created.Model, State: created.State,
-		Cost: created.EstimatedCost, CreatedAt: created.CreatedAt,
-	}
+	// The task exists and is billed, so the error names it. No Task goes with it: callers read a Task
+	// next to an error as one that ended and may be submitted again.
 	var timeout *WaitTimeoutError
 	if errors.As(err, &timeout) {
 		timeout.IdempotencyKey = created.IdempotencyKey
-		if timeout.LastState != "" {
-			accepted.State = timeout.LastState
-		}
-		return accepted, err
+		return nil, err
 	}
-	return accepted, &WaitError{TaskID: created.TaskID, IdempotencyKey: created.IdempotencyKey, Err: err}
+	failure := &WaitError{TaskID: created.TaskID, IdempotencyKey: created.IdempotencyKey, Err: err}
+	if refusal, ok := err.(*APIError); ok {
+		return nil, refusal.ofPaidCall(failure)
+	}
+	return nil, failure
 }

@@ -952,9 +952,9 @@ func resolveIdempotencyKey(given string, limit int) (string, error) {
 // original task. The same key with a different request is
 // ErrIdempotencyConflict; a changed request needs a new key.
 //
-// A create that fails after it was sent is a *CreateError wrapping the cause.
-// It carries the key that was used, and OutcomeUnknown tells whether the task
-// may exist anyway.
+// On a create that failed after it was sent, errors.As finds a *CreateError. It
+// carries the key that was used, and OutcomeUnknown tells whether the task may
+// exist anyway.
 func (c *Client) CreateTask(ctx context.Context, input CreateTaskInput, idempotencyKey string) (*CreateTaskResult, error) {
 	if strings.TrimSpace(input.Model) == "" {
 		return nil, errors.New("sparkray: input.Model is required")
@@ -982,8 +982,8 @@ func (c *Client) CreateTask(ctx context.Context, input CreateTaskInput, idempote
 }
 
 // submit sends one paid create under its idempotency key and completes
-// accepted, which is part of spec.out. Every failure comes back as a
-// *CreateError.
+// accepted, which is part of spec.out. Every failure comes back with a
+// *CreateError for errors.As to find.
 func (c *Client) submit(ctx context.Context, spec request, key, expectedCost string, accepted *CreateTaskResult) error {
 	var header http.Header
 	outcome := &createOutcome{}
@@ -994,10 +994,14 @@ func (c *Client) submit(ctx context.Context, spec request, key, expectedCost str
 	spec.respHeader = &header
 	spec.outcome = outcome
 	if err := c.do(ctx, spec); err != nil {
-		return &CreateError{
+		failure := &CreateError{
 			IdempotencyKey: key, ExpectedCost: expectedCost,
 			TaskID: c.redact(outcome.taskID), OutcomeUnknown: outcome.unknown, Err: err,
 		}
+		if refusal, ok := err.(*APIError); ok {
+			return refusal.ofPaidCall(failure)
+		}
+		return failure
 	}
 	if accepted.TaskID == "" {
 		accepted.TaskID = accepted.ID
@@ -1240,8 +1244,8 @@ func (c *Client) RetryTask(ctx context.Context, taskID, idempotencyKey string) (
 
 // RetryTaskWith is RetryTask with an optional expectedCost guard. A source
 // that cannot be retried is a 409 with Reason ReasonRetryUnavailable or
-// ReasonRetryInBatch. As with CreateTask, a failure after the request was sent
-// is a *CreateError.
+// ReasonRetryInBatch. As with CreateTask, errors.As finds a *CreateError on a
+// failure after the request was sent.
 func (c *Client) RetryTaskWith(ctx context.Context, taskID string, opts RetryOptions) (*RetryTaskResult, error) {
 	id, err := requireID(taskID, "taskID")
 	if err != nil {

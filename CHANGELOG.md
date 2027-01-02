@@ -4,22 +4,23 @@
 
 ### Added
 
-- `*WaitError` (`TaskID`, `IdempotencyKey`, wraps the cause): `Run` returns it when the task was created
-  but the wait failed, for example because the context ended or the key may not read tasks.
-- `*CreateError` (`IdempotencyKey`, `ExpectedCost`, `TaskID`, `OutcomeUnknown`, wraps the cause):
-  `CreateTask`, `CreateTaskGuarded`, `Run`, `RetryTask` and `RetryTaskWith` return it for every failure
-  after the request was sent. `OutcomeUnknown` says the task may exist; resending the identical request
-  under the same key returns it instead of paying twice.
-- `IdempotencyKey` on `*WaitTimeoutError` and `*TaskFailedError`, set by `Run`.
+- `*WaitError` (`TaskID`, `IdempotencyKey`): `errors.As` finds it when `Run` created the task but the
+  wait failed, for example because the context ended or the key may not read tasks.
+- `*CreateError` (`IdempotencyKey`, `ExpectedCost`, `TaskID`, `OutcomeUnknown`): `errors.As` finds it on
+  every failure of `CreateTask`, `CreateTaskGuarded`, `Run`, `RetryTask` and `RetryTaskWith` after the
+  request was sent. `OutcomeUnknown` says the task may exist; resending the identical request under the
+  same key returns it instead of paying twice.
+- `IdempotencyKey` on `*WaitTimeoutError` and `*TaskFailedError`, set by `Run`. Composite literals of
+  these two types without field names, such as `TaskFailedError{t}`, no longer compile; name the fields.
 - `ErrModelUnavailable` (`CodeModelUnavailable`, 40303) and `ErrEmailNotVerified`
   (`CodeEmailNotVerified`, 40310), both refinements of `ErrPermission`.
 
 ### Changed
 
-- When the wait fails, `Run` returns a non-nil `*Task` holding the ID next to the error. It is not a
-  result; check the error first, as before.
-- Failures of a create are wrapped. `errors.Is` and `errors.As` work as before; a direct type assertion
-  such as `err.(*APIError)` on a create no longer matches.
+- A create or a wait in `Run` that ends without a server answer (the context ended, the network failed)
+  returns the `*CreateError` or `*WaitError` wrapping the cause: compare with `errors.Is`, not `==`. A
+  refusal is still an `*APIError`, also in a type assertion or type switch.
+- The message of these errors says how to recover when a task exists or may exist.
 
 ### Fixed
 

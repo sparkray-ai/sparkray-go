@@ -170,8 +170,9 @@ func TestRunNamesTheTaskWhenTheWaitFails(t *testing.T) {
 			if !strings.Contains(err.Error(), "do not resubmit") {
 				t.Errorf("text = %q", err)
 			}
-			if task == nil || task.TaskID != "sr_1" || !task.InFlight() {
-				t.Errorf("task = %+v", task)
+			// A caller that reads a task next to an error as "it ended, submit again" would pay twice.
+			if task != nil {
+				t.Errorf("a task that is still running was returned with the error: %+v", task)
 			}
 			if service.created != 1 {
 				t.Errorf("%d tasks were created", service.created)
@@ -188,8 +189,8 @@ func TestRunKeepsItsOwnErrorTypesAndAddsTheKey(t *testing.T) {
 	if !ok || !errors.Is(err, ErrWaitTimeout) || timeout.TaskID != "sr_1" || timeout.IdempotencyKey != service.onlyKey(t) {
 		t.Fatalf("err = %T %v", err, err)
 	}
-	if task == nil || task.TaskID != "sr_1" || task.State != StateRunning {
-		t.Errorf("task = %+v", task)
+	if task != nil {
+		t.Errorf("a task that is still running was returned with the error: %+v", task)
 	}
 
 	service = &taskService{poll: func(w http.ResponseWriter) {
@@ -360,5 +361,99 @@ func TestAFailedRetryReportsItsKey(t *testing.T) {
 	_, err = refused.client(t).RetryTask(context.Background(), "sr_1", "k")
 	if !errors.As(err, &failure) || failure.OutcomeUnknown || !errors.Is(err, ErrInsufficientBalance) {
 		t.Fatalf("err = %+v", err)
+	}
+}
+
+// A refused paid call is an *APIError to every way of asking, and still carries what it takes to
+// recover.
+func TestARefusedPaidCallIsStillAnAPIError(t *testing.T) {
+	poor := v1Failed(402, "insufficient_quota", "insufficient_balance", "Your balance is too low for this request.")
+	down := failed(503, 503, "", nil)
+	polled := &taskService{poll: answerError(403, "permission_error", "forbidden", "operation not available to this API key")}
+	cases := []struct {
+		name    string
+		status  int
+		unknown bool
+		waiting bool
+		call    func() error
+	}{
+		{"CreateTask", 402, false, false, func() error {
+			_, err := newScriptedAPI(t, poor).client(t).CreateTask(context.Background(), CreateTaskInput{Model: "m"}, "k")
+			return err
+		}},
+		{"RetryTask", 503, true, false, func() error {
+			_, err := newScriptedAPI(t, down, down, down).client(t).RetryTask(context.Background(), "sr_0", "k")
+			return err
+		}},
+		{"a poll of Run", 403, false, true, func() error {
+			_, err := polled.start(t, Options{}).Run(context.Background(), guardInput,
+				RunOptions{IdempotencyKey: "k", Wait: WaitOptions{Interval: time.Millisecond}})
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call()
+			apiErr, ok := err.(*APIError)
+			if !ok || apiErr.Status != tc.status {
+				t.Fatalf("err = %T %v", err, err)
+			}
+			switch err.(type) {
+			case *APIError:
+			default:
+				t.Errorf("a type switch sees %T", err)
+			}
+			var create *CreateError
+			var wait *WaitError
+			if errors.As(err, &create) == tc.waiting || errors.As(err, &wait) != tc.waiting {
+				t.Fatalf("create %+v, wait %+v", create, wait)
+			}
+			var cause error
+			if tc.waiting {
+				cause = wait.Err
+				if wait.TaskID != "sr_1" || wait.IdempotencyKey != "k" {
+					t.Errorf("wait = %+v", wait)
+				}
+			} else {
+				cause = create.Err
+				if create.IdempotencyKey != "k" || create.OutcomeUnknown != tc.unknown {
+					t.Errorf("create = %+v", create)
+				}
+			}
+			// The cause is the refusal alone: it must not lead back to the error it is part of.
+			var plain *APIError
+			if !errors.As(cause, &plain) || plain.Status != tc.status || errors.As(cause, &create) || errors.As(cause, &wait) {
+				t.Errorf("cause = %#v", cause)
+			}
+			if advised := err.Error() != plain.Error(); advised != (tc.unknown || tc.waiting) {
+				t.Errorf("text = %q", err)
+			}
+		})
+	}
+}
+
+// An *APIError can reach two calls at once, here through Options.Sleep. Each call describes its own
+// create and leaves the shared error alone.
+func TestConcurrentCreatesDoNotShareTheirDetails(t *testing.T) {
+	shared := &APIError{Status: 429, Message: "stop"}
+	down := v1Failed(503, "api_error", "task_creation_failed", "unavailable")
+	var calls sync.WaitGroup
+	for _, key := range []string{"a", "b", "c", "d"} {
+		client := newScriptedAPI(t, down).client(t)
+		client.sleep = func(context.Context, time.Duration) error { return shared }
+		calls.Add(1)
+		go func() {
+			defer calls.Done()
+			_, err := client.CreateTask(context.Background(), CreateTaskInput{Model: "m"}, key)
+			var create *CreateError
+			if !errors.As(err, &create) || create.IdempotencyKey != key || !create.OutcomeUnknown {
+				t.Errorf("key %q: err = %#v", key, err)
+			}
+		}()
+	}
+	calls.Wait()
+	var create *CreateError
+	if errors.As(shared, &create) || shared.Error() != "sparkray: stop, HTTP 429" {
+		t.Errorf("the shared error was changed: %v", shared)
 	}
 }
